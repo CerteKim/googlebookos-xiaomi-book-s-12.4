@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef SW_HEADPHONE_INSERT
@@ -23,13 +24,15 @@ static int open_jack_evdev(void) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strncmp(de->d_name, "event", 5) != 0) continue;
-        char path[128];
+        char path[300];
         snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         char name[128] = {0};
         if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
             if (strstr(name, "Headset Jack") != NULL) {
+                printf("a51-jack-watch: opened %s (%s)\n", path, name);
+                fflush(stdout);
                 closedir(d);
                 return fd;
             }
@@ -41,11 +44,23 @@ static int open_jack_evdev(void) {
 }
 
 static void apply_route(int headphone_plugged) {
-    const char *cmd = headphone_plugged
-        ? "/bin/audio-speaker-route headphone >/dev/null 2>&1"
-        : "/bin/audio-speaker-route enable >/dev/null 2>&1";
-    int rc = system(cmd);
-    (void)rc;
+    const char *mode = headphone_plugged ? "headphone" : "enable";
+    printf("a51-jack-watch: switching audio route -> %s\n", mode);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *const argv[] = {
+            "/bin/busybox", "sh", "/bin/audio-speaker-route", (char *)mode, NULL
+        };
+        execv("/bin/busybox", argv);
+        _exit(127);
+    } else if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        printf("a51-jack-watch: route %s exit=%d\n", mode,
+               WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        fflush(stdout);
+    }
 }
 
 int main(void) {
@@ -54,12 +69,17 @@ int main(void) {
         fd = open_jack_evdev();
         if (fd < 0) sleep(1);
     }
-    if (fd < 0) return 0;
+    if (fd < 0) {
+        fprintf(stderr, "a51-jack-watch: Headset Jack evdev not found\n");
+        return 0;
+    }
 
     unsigned char sw_bits[(SW_MAX / 8) + 1];
     memset(sw_bits, 0, sizeof(sw_bits));
     if (ioctl(fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
         int plugged = (sw_bits[SW_HEADPHONE_INSERT / 8] >> (SW_HEADPHONE_INSERT % 8)) & 1;
+        printf("a51-jack-watch: initial SW_HEADPHONE_INSERT=%d\n", plugged);
+        fflush(stdout);
         if (plugged) {
             apply_route(1);
         }
