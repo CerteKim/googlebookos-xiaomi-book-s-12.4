@@ -27,11 +27,11 @@
 | 内置 NVMe 单盘双系统 | ✅ 正常 | Windows 11 图形化双系统安装器（`A51-DualBoot-Installer.ps1`，支持自定义大小 `A51SHARE` exFAT 双系统共享分区）+ 横屏 UEFI 图形选单（`a51-bootmenu.efi`，音量键/方向键切换 + 5 秒自动启动）+ 4-cell `pcie2` `iommu-map`，不修改原 Windows ESP，支持一键卸载扩回 C 盘 |
 | TF 卡槽（microSD） | 🧪 已实现（待实测） | 内核已启用 `CONFIG_MMC_SDHCI_PLTFM` + `CONFIG_MMC_SDHCI_MSM` + `CONFIG_MMC_CQHCI` 驱动设备树 `&sdhc_2`（`8804000.mmc`），并在 `storage.fstab` 注册 `voldmanaged=sdcard1:auto`（维护者暂无 TF 卡，待社区实机验证） |
 | 触控笔（小米灵感触控笔） | ⚠️ 暂不可用 | Linux/Android 已识别 Himax 数字化仪 `/dev/input/event5`（`hid-over-i2c 4858:121A Stylus`，含压感/倾角/90° 旋转），但 Linux 6.18 主线缺少侧边磁吸无线充电与唤醒驱动 `renesas,ra9530`（`charger@3b`），导致无法磁吸充电与自动配对唤醒（维护者暂无手写笔实测，欢迎社区反馈 `getevent -l /dev/input/event5` 日志协助排查） |
-| 3.5mm 耳机孔 | 🧪 已实现（待实测） | 已内置零轮询静态守护程序 `a51-jack-watch` 监听 `/dev/input/event6`（`SW_HEADPHONE_INSERT`），插入/拔出 3.5mm 耳机时自动通过 `audio-speaker-route` 在双扬声器与 WCD9340 `HPHL/HPHR` 之间切换（维护者暂无 3.5mm 耳机，待社区实机验证） |
+| 3.5mm 耳机孔 | ✅ 正常 | WCD9340 MBHC（`normally-closed` 设备树配置）+ 零轮询静态守护程序 `a51-jack-watch` 监听 `/dev/input/event6`（`SW_HEADPHONE_INSERT`），插入/拔出 3.5mm 耳机时自动在双扬声器与 WCD9340 `HPHL/HPHR` 之间无爆音切换（已实机验证） |
 
 ## 已知限制与待适配项（TODO）
 
-- **TF 卡（microSD）与 3.5mm 耳机孔**：驱动与自动切换路由已合入主线，待有实体卡/耳机的用户实机反馈验证。
+- **TF 卡（microSD）**：控制器与 `vold` 挂载配置已合入主线（`/sys/class/mmc_host/mmc0` 已上线），待有实体 TF 卡的用户实机反馈验证。
 - **触控笔**：需适配或移植侧边 `renesas,ra9530` 磁吸充电/唤醒驱动，并验证满电小米灵感触控笔在 `/dev/input/event5` 的上报情况。
 - **视频硬件编码 & AV1 硬解**：SC8180X 硬件本身不支持 AV1；GooglebookOS 上游目前仅提供 OMX 硬解（`libOmxVdec.so`），录屏与录像走 `c2.android.avc.encoder` CPU 软编。
 - **Type-C 仅 Host 模式**：Type-C 口默认按笔记本主机（Host）模式工作，支持 U 盘/键鼠/扩展坞/DP 外接屏，不支持作为 USB 从设备（MTP / USB ADB）直连另一台 PC（调试请用无线 ADB，传文件可用 U 盘或 `A51SHARE` 共享分区）。

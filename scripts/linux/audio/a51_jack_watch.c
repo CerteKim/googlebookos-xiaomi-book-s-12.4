@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,22 @@
 #ifndef SW_HEADPHONE_INSERT
 #define SW_HEADPHONE_INSERT 0x02
 #endif
+
+static void klog(const char *fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    fputs(buf, stdout);
+    fflush(stdout);
+    int kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (kfd >= 0) {
+        (void)write(kfd, buf, (size_t)n);
+        close(kfd);
+    }
+}
 
 static int open_jack_evdev(void) {
     DIR *d = opendir("/dev/input");
@@ -31,8 +48,7 @@ static int open_jack_evdev(void) {
         char name[128] = {0};
         if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
             if (strstr(name, "Headset Jack") != NULL) {
-                printf("a51-jack-watch: opened %s (%s)\n", path, name);
-                fflush(stdout);
+                klog("a51-jack-watch: opened %s (%s)\n", path, name);
                 closedir(d);
                 return fd;
             }
@@ -45,8 +61,7 @@ static int open_jack_evdev(void) {
 
 static void apply_route(int headphone_plugged) {
     const char *mode = headphone_plugged ? "headphone" : "enable";
-    printf("a51-jack-watch: switching audio route -> %s\n", mode);
-    fflush(stdout);
+    klog("a51-jack-watch: switching audio route -> %s\n", mode);
     pid_t pid = fork();
     if (pid == 0) {
         char *const argv[] = {
@@ -57,9 +72,8 @@ static void apply_route(int headphone_plugged) {
     } else if (pid > 0) {
         int status = 0;
         waitpid(pid, &status, 0);
-        printf("a51-jack-watch: route %s exit=%d\n", mode,
-               WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-        fflush(stdout);
+        klog("a51-jack-watch: route %s exit=%d\n", mode,
+             WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     }
 }
 
@@ -70,16 +84,18 @@ int main(void) {
         if (fd < 0) sleep(1);
     }
     if (fd < 0) {
-        fprintf(stderr, "a51-jack-watch: Headset Jack evdev not found\n");
+        klog("a51-jack-watch: Headset Jack evdev not found\n");
         return 0;
     }
 
     unsigned char sw_bits[(SW_MAX / 8) + 1];
     memset(sw_bits, 0, sizeof(sw_bits));
     if (ioctl(fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
-        int plugged = (sw_bits[SW_HEADPHONE_INSERT / 8] >> (SW_HEADPHONE_INSERT % 8)) & 1;
-        printf("a51-jack-watch: initial SW_HEADPHONE_INSERT=%d\n", plugged);
-        fflush(stdout);
+        /* Book S 12.4 WCD9340 MBHC with normally-closed DT flags reports
+         * active-low switch polarity: raw=1 when unplugged, raw=0 when plugged. */
+        int raw = (sw_bits[SW_HEADPHONE_INSERT / 8] >> (SW_HEADPHONE_INSERT % 8)) & 1;
+        int plugged = !raw;
+        klog("a51-jack-watch: initial SW_HEADPHONE_INSERT raw=%d -> plugged=%d\n", raw, plugged);
         if (plugged) {
             apply_route(1);
         }
@@ -90,7 +106,10 @@ int main(void) {
         ssize_t n = read(fd, &ev, sizeof(ev));
         if (n == (ssize_t)sizeof(ev)) {
             if (ev.type == EV_SW && ev.code == SW_HEADPHONE_INSERT) {
-                apply_route(ev.value ? 1 : 0);
+                int raw = ev.value ? 1 : 0;
+                int plugged = !raw;
+                klog("a51-jack-watch: EV_SW SW_HEADPHONE_INSERT raw=%d -> plugged=%d\n", raw, plugged);
+                apply_route(plugged);
             }
         } else if (n < 0 && errno == EINTR) {
             continue;

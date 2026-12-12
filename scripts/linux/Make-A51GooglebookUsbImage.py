@@ -484,20 +484,27 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
             if audio_bin == "bin/audio-speaker-route":
                 txt = """#!/bin/busybox sh
 # Xiaomi Book S 12.4 (a51): WCD9340 -> WSA881x speakers OR 3.5mm HPHL/HPHR headphone jack.
+# Note: Never tear down WSA881x DAC/BOOST/COMP or RX INT7_1/8_1 mid-stream (causes SLIMbus
+# RX port 0 overflow and breaks WSA881x re-enable). Mute speakers cleanly via RX7/RX8 Digital
+# Volume 0 instead, and keep COMP1/COMP2 off so HPHL/HPHR uses register gain directly.
 set -eu
 export PATH=/bin:/sbin
 grep -q 'Xiaomi Book 12.4' /proc/asound/cards
-mix() { tinymix -D 0 set "$@" 2>/dev/null || true; }
+mix() {
+    if ! tinymix -D 0 set "$@" 2>/dev/null; then
+        echo "a51-audio-route: tinymix failed: $*" > /dev/kmsg 2>/dev/null || true
+    fi
+}
 case "${1:-enable}" in
 enable)
-    mix 'RX INT1 SEC MIX HPHL Switch' 0
-    mix 'RX INT2 SEC MIX HPHR Switch' 0
+    mix 'RX1 Digital Volume' 0
+    mix 'RX2 Digital Volume' 0
     mix 'COMP1 Switch' 0
     mix 'COMP2 Switch' 0
+    mix 'RX INT1_1 INTERP' ZERO
+    mix 'RX INT2_1 INTERP' ZERO
     mix 'RX INT1_1 MIX1 INP0' ZERO
     mix 'RX INT2_1 MIX1 INP0' ZERO
-    mix 'RX7 Digital Volume' 84
-    mix 'RX8 Digital Volume' 84
     mix 'SLIMBUS_0_RX Audio Mixer MultiMedia1' 1
     mix 'SLIM RX0 MUX' AIF1_PB
     mix 'SLIM RX1 MUX' AIF1_PB
@@ -511,38 +518,39 @@ enable)
         mix "$side BOOST Switch" 1
         mix "$side DAC Switch" 1
     done
+    mix 'RX7 Digital Volume' 84
+    mix 'RX8 Digital Volume' 84
     ;;
 headphone)
-    for side in SpkrLeft SpkrRight; do
-        mix "$side DAC Switch" 0
-        mix "$side BOOST Switch" 0
-        mix "$side COMP Switch" 0
-    done
-    mix 'RX INT7_1 MIX1 INP0' ZERO
-    mix 'RX INT8_1 MIX1 INP0' ZERO
+    mix 'RX7 Digital Volume' 0
+    mix 'RX8 Digital Volume' 0
+    mix 'COMP1 Switch' 0
+    mix 'COMP2 Switch' 0
+    mix 'HPHL Volume' 20
+    mix 'HPHR Volume' 20
+    mix 'RX1 Digital Volume' 84
+    mix 'RX2 Digital Volume' 84
     mix 'SLIMBUS_0_RX Audio Mixer MultiMedia1' 1
     mix 'SLIM RX0 MUX' AIF1_PB
     mix 'SLIM RX1 MUX' AIF1_PB
+    mix 'RX INT1 DEM MUX' CLSH_DSM_OUT
+    mix 'RX INT2 DEM MUX' CLSH_DSM_OUT
     mix 'RX INT1_1 MIX1 INP0' RX0
     mix 'RX INT2_1 MIX1 INP0' RX1
     mix 'RX INT1_1 INTERP' 'RX INT1_1 MIX1'
     mix 'RX INT2_1 INTERP' 'RX INT2_1 MIX1'
-    mix 'RX INT1 DEM MUX' CLSH_DSM_OUT
-    mix 'RX INT2 DEM MUX' CLSH_DSM_OUT
-    mix 'RX1 Digital Volume' 84
-    mix 'RX2 Digital Volume' 84
-    mix 'HPHL Volume' 18
-    mix 'HPHR Volume' 18
-    mix 'COMP1 Switch' 1
-    mix 'COMP2 Switch' 1
-    mix 'RX INT1 SEC MIX HPHL Switch' 1
-    mix 'RX INT2 SEC MIX HPHR Switch' 1
     ;;
 disable)
-    mix 'RX INT1 SEC MIX HPHL Switch' 0
-    mix 'RX INT2 SEC MIX HPHR Switch' 0
+    mix 'RX1 Digital Volume' 0
+    mix 'RX2 Digital Volume' 0
     mix 'COMP1 Switch' 0
     mix 'COMP2 Switch' 0
+    mix 'RX INT1_1 INTERP' ZERO
+    mix 'RX INT2_1 INTERP' ZERO
+    mix 'RX INT1_1 MIX1 INP0' ZERO
+    mix 'RX INT2_1 MIX1 INP0' ZERO
+    mix 'RX7 Digital Volume' 0
+    mix 'RX8 Digital Volume' 0
     for side in SpkrLeft SpkrRight; do
         mix "$side DAC Switch" 0
         mix "$side BOOST Switch" 0
