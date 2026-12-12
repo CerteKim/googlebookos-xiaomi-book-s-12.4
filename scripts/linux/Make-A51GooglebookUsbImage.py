@@ -474,14 +474,86 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
             qti_list.write_text(files_txt.rstrip("\n") + "\n" + idc_rel + "\n")
         print(f"Installed {idc_rel} into vendor overlay")
 
-    # 3e. Adapt audio-speaker-route and audio-microphone-route for Book S 12.4
+    # 3e. Adapt audio-speaker-route (with 3.5mm HPHL/HPHR support) and audio-microphone-route for Book S 12.4
     for audio_bin in ("bin/audio-speaker-route", "bin/audio-microphone-route"):
         ap = root / audio_bin
         if ap.is_file():
             txt = ap.read_text()
             if "Surface-Pro-X" in txt:
                 txt = txt.replace("Surface-Pro-X", "Xiaomi Book 12.4")
-            if audio_bin == "bin/audio-microphone-route":
+            if audio_bin == "bin/audio-speaker-route":
+                txt = """#!/bin/busybox sh
+# Xiaomi Book S 12.4 (a51): WCD9340 -> WSA881x speakers OR 3.5mm HPHL/HPHR headphone jack.
+set -eu
+export PATH=/bin:/sbin
+grep -q 'Xiaomi Book 12.4' /proc/asound/cards
+mix() { tinymix -D 0 set "$@" 2>/dev/null || true; }
+case "${1:-enable}" in
+enable)
+    mix 'RX INT1 SEC MIX HPHL Switch' 0
+    mix 'RX INT2 SEC MIX HPHR Switch' 0
+    mix 'COMP1 Switch' 0
+    mix 'COMP2 Switch' 0
+    mix 'RX INT1_1 MIX1 INP0' ZERO
+    mix 'RX INT2_1 MIX1 INP0' ZERO
+    mix 'RX7 Digital Volume' 84
+    mix 'RX8 Digital Volume' 84
+    mix 'SLIMBUS_0_RX Audio Mixer MultiMedia1' 1
+    mix 'SLIM RX0 MUX' AIF1_PB
+    mix 'SLIM RX1 MUX' AIF1_PB
+    mix 'RX INT7_1 MIX1 INP0' RX0
+    mix 'RX INT8_1 MIX1 INP0' RX1
+    mix 'RX INT7_1 INTERP' 'RX INT7_1 MIX1'
+    mix 'RX INT8_1 INTERP' 'RX INT8_1 MIX1'
+    for side in SpkrLeft SpkrRight; do
+        mix "$side VISENSE Switch" 0
+        mix "$side COMP Switch" 1
+        mix "$side BOOST Switch" 1
+        mix "$side DAC Switch" 1
+    done
+    ;;
+headphone)
+    for side in SpkrLeft SpkrRight; do
+        mix "$side DAC Switch" 0
+        mix "$side BOOST Switch" 0
+        mix "$side COMP Switch" 0
+    done
+    mix 'RX INT7_1 MIX1 INP0' ZERO
+    mix 'RX INT8_1 MIX1 INP0' ZERO
+    mix 'SLIMBUS_0_RX Audio Mixer MultiMedia1' 1
+    mix 'SLIM RX0 MUX' AIF1_PB
+    mix 'SLIM RX1 MUX' AIF1_PB
+    mix 'RX INT1_1 MIX1 INP0' RX0
+    mix 'RX INT2_1 MIX1 INP0' RX1
+    mix 'RX INT1_1 INTERP' 'RX INT1_1 MIX1'
+    mix 'RX INT2_1 INTERP' 'RX INT2_1 MIX1'
+    mix 'RX INT1 DEM MUX' CLSH_DSM_OUT
+    mix 'RX INT2 DEM MUX' CLSH_DSM_OUT
+    mix 'RX1 Digital Volume' 84
+    mix 'RX2 Digital Volume' 84
+    mix 'HPHL Volume' 18
+    mix 'HPHR Volume' 18
+    mix 'COMP1 Switch' 1
+    mix 'COMP2 Switch' 1
+    mix 'RX INT1 SEC MIX HPHL Switch' 1
+    mix 'RX INT2 SEC MIX HPHR Switch' 1
+    ;;
+disable)
+    mix 'RX INT1 SEC MIX HPHL Switch' 0
+    mix 'RX INT2 SEC MIX HPHR Switch' 0
+    mix 'COMP1 Switch' 0
+    mix 'COMP2 Switch' 0
+    for side in SpkrLeft SpkrRight; do
+        mix "$side DAC Switch" 0
+        mix "$side BOOST Switch" 0
+        mix "$side COMP Switch" 0
+    done
+    mix 'SLIMBUS_0_RX Audio Mixer MultiMedia1' 0
+    ;;
+*) exit 2;;
+esac
+"""
+            elif audio_bin == "bin/audio-microphone-route":
                 # Keep both SLIM TX0 and SLIM TX1 enabled so Android's 2-channel AudioIn_1E
                 # stays clock-locked at 48 kHz (rate=1.00001), and feed the louder DMIC1
                 # into both DEC0 and DEC1 at +4 dB (88).
@@ -502,8 +574,8 @@ enable)
     mix 'ADC MUX1' DMIC
     mix 'DMIC MUX0' DMIC1
     mix 'DMIC MUX1' DMIC1
-    mix 'DEC0 Volume' 84
-    mix 'DEC1 Volume' 84
+    mix 'DEC0 Volume' 100
+    mix 'DEC1 Volume' 100
     ;;
 disable)
     mix 'DMIC MUX0' ZERO
@@ -520,6 +592,21 @@ esac
             ap.write_text(txt)
             os.chmod(ap, 0o755)
             print(f"Patched {audio_bin}: Xiaomi Book 12.4")
+
+    # 3e1. Install 3.5mm Headset Jack watcher daemon + add TF card (sdhc_2) to vold storage.fstab
+    jack_bin = WORK / "out/audio/a51-jack-watch"
+    if jack_bin.is_file():
+        shutil.copy2(jack_bin, root / "bin/a51-jack-watch")
+        os.chmod(root / "bin/a51-jack-watch", 0o755)
+        print("Installed bin/a51-jack-watch (3.5mm headset jack auto-router)")
+
+    sfstab = root / "etc/sq2-usb/storage.fstab"
+    if sfstab.is_file():
+        stxt = sfstab.read_text()
+        sd_line = "/devices/platform/soc@0/8804000.mmc/mmc_host* auto auto defaults voldmanaged=sdcard1:auto"
+        if sd_line not in stxt:
+            sfstab.write_text(stxt.rstrip("\n") + "\n" + sd_line + "\n")
+            print("Patched etc/sq2-usb/storage.fstab: added Book S microSD (sdhc_2 / 8804000.mmc) voldmanaged=sdcard1:auto")
 
     # 3e2. Patch etc/sq2-audio/audio-hal so StreamPrimary capture also uses synchronous
     # StreamAlsa::start/transfer (proxy_read_with_retries) instead of StreamAlsaMonoPipe,
@@ -820,6 +907,7 @@ esac
         "nsenter -t 1 -m -r -- /system/bin/settings put global disable_window_blurs 1 >/dev/null 2>&1 || true; "
         "echo 10 > /sys/class/devfreq/2c00000.gpu/polling_interval 2>/dev/null || true; "
         "for _p in /sys/devices/system/cpu/cpufreq/policy*; do echo 500 > \"$_p/schedutil/rate_limit_us\" 2>/dev/null || true; done; "
+        "[ -x /bin/a51-jack-watch ] && /bin/a51-jack-watch >/logs/a51-jack-watch.txt 2>&1 & "
         "if [ -b /dev/block/by-name/A51SHARE ]; then "
         "SHARE_DEV=$(readlink -f /dev/block/by-name/A51SHARE); "
         "nsenter -t 1 -m -- /system/bin/mkdir -p /data/media/0/SharedWithWindows 2>/dev/null || true; "

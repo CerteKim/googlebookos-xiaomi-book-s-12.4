@@ -177,7 +177,10 @@ $SC --file .config --enable QCOM_FASTRPC
 $SC --file .config --enable NVME_CORE
 $SC --file .config --enable BLK_DEV_NVME
 $SC --file .config --enable MMC
+$SC --file .config --enable MMC_BLOCK
 $SC --file .config --enable MMC_SDHCI
+$SC --file .config --enable MMC_SDHCI_PLTFM
+$SC --file .config --enable MMC_CQHCI
 $SC --file .config --enable MMC_SDHCI_MSM
 # --- USB: keyboard, storage, adb transport later ---
 $SC --file .config --enable USB_SUPPORT
