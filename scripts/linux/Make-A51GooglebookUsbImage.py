@@ -574,8 +574,8 @@ enable)
     mix 'ADC MUX1' DMIC
     mix 'DMIC MUX0' DMIC1
     mix 'DMIC MUX1' DMIC1
-    mix 'DEC0 Volume' 100
-    mix 'DEC1 Volume' 100
+    mix 'DEC0 Volume' 112
+    mix 'DEC1 Volume' 112
     ;;
 disable)
     mix 'DMIC MUX0' ZERO

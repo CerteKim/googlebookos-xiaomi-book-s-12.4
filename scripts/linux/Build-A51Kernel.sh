@@ -103,6 +103,11 @@ dp_block = (
 )
 if "&mdss_dp0 {" not in s:
     p.write_text(s + dp_block)
+s = p.read_text()
+old_mbhc = "\t\t\t\tqcom,micbias4-microvolt = <1800000>;\n\t\t\t\tqcom,mbhc-buttons-vthreshold-microvolt ="
+new_mbhc = "\t\t\t\tqcom,micbias4-microvolt = <1800000>;\n\t\t\t\tqcom,hphl-jack-type-normally-closed;\n\t\t\t\tqcom,ground-jack-type-normally-closed;\n\t\t\t\tqcom,mbhc-buttons-vthreshold-microvolt ="
+if "qcom,hphl-jack-type-normally-closed;" not in s and old_mbhc in s:
+    p.write_text(s.replace(old_mbhc, new_mbhc, 1))
 PY
 if ! grep -q "sc8180x-xiaomi-book-12.4" "$KDTS/Makefile"; then
   echo "adding DTB to qcom Makefile"
