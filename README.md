@@ -19,12 +19,12 @@
 | 温控与 RTC 时钟 | ✅ 正常 | `QCOM_TSENS` + `NVMEM_QCOM_QFPROM` + `vendor.thermal-hal`；`/dev/rtc0`（`pm8xxx-rtc`） |
 | 重力传感器 / 自动旋转 | ✅ 正常 | `qcslpi8180.mbn` + `QCOM_FASTRPC` + Book S 传感器配置与 `socinfo` + 轴方向校准，四方向自动旋转正常 |
 | Type-C DP 视频输出 | ✅ 正常 | `mdss_dp0` ↔ `usb_prim_qmpphy`、`usbprim-sbu-mux`、`aux-hpd-bridge` 开机 HPD 缓存、`pmic_glink_altmode` `mux=3` USB3+DP 并发与 `spx-qmp-lifecycle.patch` |
-| 自动亮度（ALS） | ✅ 正常 | SLPI `STK3A5X` 光感（`ambient_light`）经 `a51-als-feeder` + `a51_als_bridge.ko` 桥接至 `sensors.spx.so`，系统原生自动调节亮度实机正常 |
+| 自动亮度（ALS） | ✅ 正常 | SLPI `STK3A5X` 光感（`ambient_light`）经 `a51-als-feeder` + `a51_als_bridge.ko` 桥接至 `sensors.spx.so`，系统原生自动调节亮度实机正常（已支持息屏自动退订 SLPI、亮屏 1 Hz `NoWakeup` 与 3% 变化死区节流） |
 | 视频硬件解码（Venus） | ✅ 正常 | 默认 **EL2 模式**下 `venus-core` (`sq2_no_tz=1` + `full_image_video.py --ensure-venus-hooks`) + `venus-dec` 与双摄共存，预置 5 编码 XML 消除开机竞态，向 Android 稳定注册全部 5 项硬解（**H.264 / HEVC / VP8 / VP9 / MPEG-2**，`OMX.qcom.video.decoder.*`） |
 | 系统原生录屏 | ✅ 正常 | `vendor.qti.hardware.display.allocator-service` 放行 `RGBA_8888 + VIDEO_ENCODER + GPU (0x10303)` 缓冲，通过 `c2.android.avc.encoder` 软编正常录制并保存 |
 | EL2 & KVM 虚拟化 | ✅ 正常 | `slbounce` 切入 ARM64 EL2，内核启用 **KVM VHE**（`/dev/kvm`），GRUB 默认第 1 项启动 EL2（第 2 项保留 EL1 回退） |
 | 前后摄像头 | ✅ 正常 | 前置 5MP `GC5035`（`CSIPHY2` 2-lane，色彩与黑电平校准）+ 后置 13MP `S5K3L6`（`CSIPHY0` 4-lane，`provider` 方向补丁 + `GT9769T` VCM 原厂阻尼参数与亮度归一化 CDAF 自动对焦） |
-| 内置 NVMe 单盘双系统 | ✅ 正常 | Windows 11 图形化双系统安装器（`A51-DualBoot-Installer.ps1`，支持自定义大小 `A51SHARE` exFAT 双系统共享分区）+ 横屏 UEFI 图形选单（`a51-bootmenu.efi`，音量键/方向键切换 + 5 秒自动启动）+ 4-cell `pcie2` `iommu-map`，不修改原 Windows ESP，支持一键卸载扩回 C 盘 |
+| 内置 NVMe 单盘双系统 | ✅ 正常 | Windows 11 图形化双系统安装器（`A51-DualBoot-Installer.ps1`，支持自定义大小 `A51SHARE` exFAT 双系统共享分区）+ 横屏 UEFI 图形选单（`a51-bootmenu.efi`，音量键/方向键切换 + 5 秒自动启动）+ 4-cell `pcie2` `iommu-map` + EL2 模式默认启用 NVMe APST（`25000 us`）与 PCIe ASPM L1.2（`powersupersave`），不修改原 Windows ESP，支持一键卸载扩回 C 盘 |
 | TF 卡槽（microSD） | 🧪 已实现（待实测） | 内核已启用 `CONFIG_MMC_SDHCI_PLTFM` + `CONFIG_MMC_SDHCI_MSM` + `CONFIG_MMC_CQHCI` 驱动设备树 `&sdhc_2`（`8804000.mmc`），并在 `storage.fstab` 注册 `voldmanaged=sdcard1:auto`（维护者暂无 TF 卡，待社区实机验证） |
 | 触控笔（小米灵感触控笔） | ⚠️ 暂不可用 | Linux/Android 已识别 Himax 数字化仪 `/dev/input/event5`（`hid-over-i2c 4858:121A Stylus`，含压感/倾角/90° 旋转），但 Linux 6.18 主线缺少侧边磁吸无线充电与唤醒驱动 `renesas,ra9530`（`charger@3b`），导致无法磁吸充电与自动配对唤醒（维护者暂无手写笔实测，欢迎社区反馈 `getevent -l /dev/input/event5` 日志协助排查） |
 | 3.5mm 耳机孔 | ✅ 正常 | WCD9340 MBHC（`normally-closed` 设备树配置）+ 零轮询静态守护程序 `a51-jack-watch` 监听 `/dev/input/event6`（`SW_HEADPHONE_INSERT`），插入/拔出 3.5mm 耳机时自动在双扬声器与 WCD9340 `HPHL/HPHR` 之间无爆音切换（已实机验证） |
@@ -37,7 +37,7 @@
 - **录屏或开启悬浮窗时无法打开开始菜单**：Android 17 `mica 286.R2` 上游 `NexusLauncher`（`TaskbarOverlayController`）存在已知问题——系统录屏进行中，或存在获得「显示在其他应用上层（`SYSTEM_ALERT_WINDOW`）」权限的悬浮窗应用时，点击开始菜单无法弹出/会被立即收起；结束录屏或关闭对应应用的悬浮窗权限后可恢复（若偶发仍打不开，强行停止桌面启动器即可恢复）。
 - **Type-C 仅 Host 模式**：Type-C 口默认按笔记本主机（Host）模式工作，支持 U 盘/键鼠/扩展坞/DP 外接屏，不支持作为 USB 从设备（MTP / USB ADB）直连另一台 PC（调试请用无线 ADB，传文件可用 U 盘或 `A51SHARE` 共享分区）。
 - **充电上限 80% 开关**：SC8180X 闭源 ADSP 固件不支持较新平台的 `BATTMGR_CHG_CTRL_LIMIT_EN` 停充指令，系统设置中的 80% 充电优化开关不会截断充电。
-- **息屏待机功耗偏高（未启用整机 `s2idle` 深度休眠）**：GooglebookOS 上游内核默认启用 `suspend.screen_only=Y`（且未开启 `CONFIG_PM_WAKELOCKS`）以防止 SC8180X 平台外设休眠睡死，息屏时仅关背光并进入 Android Doze，不触发内核级挂起；实测连 Wi-Fi 息屏待机约 `0.67 W`（约 `2.1% / 小时`），长时间不用建议开启飞行模式或直接关机。
+- **待机与亮屏功耗说明**：已启用内置 NVMe APST + PCIe ASPM L1.2（`powersupersave`）、空闲 USB 控制器 / xHCI 自动 Runtime PM、`a51-als-feeder` 息屏自动退订 SLPI 与 GPU/CPU 调频轮询节流；但 GooglebookOS 上游内核默认启用 `suspend.screen_only=Y`（未启用整机 `s2idle` 深度休眠）以防止 SC8180X 外设休眠睡死，息屏时仅关背光并进入 Android Doze（实测连 Wi-Fi 息屏待机约 `0.67 W` / 约 `2.1% / 小时`，长时间不用建议开飞行模式或关机）。此外，12.4 寸 2560×1600 Video-mode DSC LCD 无面板自刷新（PSR），最低亮度纯静态亮屏待机实测约 `1.7~1.85 W`，横屏（`ROT_90`）动态画面由 Adreno 680 GPU 走 `CLIENT` 合成（静态桌面时 GPU 自动 `suspended`）。
 - **Surface Pro X 专属高级设置项**：「高级设置」中的触摸校准与下口 USB 模式为 Surface Pro X 专用节点，在 Book S 上提示不可用属正常现象。
 
 ## 基线来源
