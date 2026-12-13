@@ -36,6 +36,7 @@
 - **视频硬件编码 & AV1 硬解**：SC8180X 硬件本身不支持 AV1；GooglebookOS 上游目前仅提供 OMX 硬解（`libOmxVdec.so`），录屏与录像走 `c2.android.avc.encoder` CPU 软编。
 - **Type-C 仅 Host 模式**：Type-C 口默认按笔记本主机（Host）模式工作，支持 U 盘/键鼠/扩展坞/DP 外接屏，不支持作为 USB 从设备（MTP / USB ADB）直连另一台 PC（调试请用无线 ADB，传文件可用 U 盘或 `A51SHARE` 共享分区）。
 - **充电上限 80% 开关**：SC8180X 闭源 ADSP 固件不支持较新平台的 `BATTMGR_CHG_CTRL_LIMIT_EN` 停充指令，系统设置中的 80% 充电优化开关不会截断充电。
+- **息屏待机功耗偏高（未启用整机 `s2idle` 深度休眠）**：GooglebookOS 上游内核默认启用 `suspend.screen_only=Y`（且未开启 `CONFIG_PM_WAKELOCKS`）以防止 SC8180X 平台外设休眠睡死，息屏时仅关背光并进入 Android Doze，不触发内核级挂起；实测连 Wi-Fi 息屏待机约 `0.67 W`（约 `2.1% / 小时`），长时间不用建议开启飞行模式或直接关机。
 - **Surface Pro X 专属高级设置项**：「高级设置」中的触摸校准与下口 USB 模式为 Surface Pro X 专用节点，在 Book S 上提示不可用属正常现象。
 
 ## 基线来源
