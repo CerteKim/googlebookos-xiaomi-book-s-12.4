@@ -33,7 +33,8 @@
 
 - **TF 卡（microSD）**：控制器与 `vold` 挂载配置已合入主线（`/sys/class/mmc_host/mmc0` 已上线），待有实体 TF 卡的用户实机反馈验证。
 - **触控笔**：需适配或移植侧边 `renesas,ra9530` 磁吸充电/唤醒驱动，并验证满电小米灵感触控笔在 `/dev/input/event5` 的上报情况。
-- **视频硬件编码 & AV1 硬解**：SC8180X 硬件本身不支持 AV1；GooglebookOS 上游目前仅提供 OMX 硬解（`libOmxVdec.so`），录屏与录像走 `c2.android.avc.encoder` CPU 软编。
+- **录屏硬件编码 & AV1 硬解**：系统原生录屏功能已修复可用，但 GooglebookOS 上游目前仅提供 OMX 视频硬解（`libOmxVdec.so`）、未提供 Venus 硬件编码器，因此录屏与录像目前走 `c2.android.avc.encoder` CPU 软编；SC8180X 硬件本身不支持 AV1 硬解。
+- **录屏或开启悬浮窗时无法打开开始菜单**：Android 17 `mica 286.R2` 上游 `NexusLauncher`（`TaskbarOverlayController`）存在已知问题——系统录屏进行中，或存在获得「显示在其他应用上层（`SYSTEM_ALERT_WINDOW`）」权限的悬浮窗应用时，点击开始菜单无法弹出/会被立即收起；结束录屏或关闭对应应用的悬浮窗权限后可恢复（若偶发仍打不开，强行停止桌面启动器即可恢复）。
 - **Type-C 仅 Host 模式**：Type-C 口默认按笔记本主机（Host）模式工作，支持 U 盘/键鼠/扩展坞/DP 外接屏，不支持作为 USB 从设备（MTP / USB ADB）直连另一台 PC（调试请用无线 ADB，传文件可用 U 盘或 `A51SHARE` 共享分区）。
 - **充电上限 80% 开关**：SC8180X 闭源 ADSP 固件不支持较新平台的 `BATTMGR_CHG_CTRL_LIMIT_EN` 停充指令，系统设置中的 80% 充电优化开关不会截断充电。
 - **息屏待机功耗偏高（未启用整机 `s2idle` 深度休眠）**：GooglebookOS 上游内核默认启用 `suspend.screen_only=Y`（且未开启 `CONFIG_PM_WAKELOCKS`）以防止 SC8180X 平台外设休眠睡死，息屏时仅关背光并进入 Android Doze，不触发内核级挂起；实测连 Wi-Fi 息屏待机约 `0.67 W`（约 `2.1% / 小时`），长时间不用建议开启飞行模式或直接关机。
