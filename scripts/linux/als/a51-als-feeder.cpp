@@ -28,6 +28,22 @@ static std::string readFirstLine(const std::string& path) {
   return s;
 }
 
+static bool isScreenOn() {
+  std::string br = readFirstLine("/sys/class/backlight/backlight/brightness");
+  if (!br.empty()) {
+    try {
+      if (std::stoi(br) <= 0) return false;
+    } catch (...) {}
+  }
+  std::string bp = readFirstLine("/sys/class/backlight/backlight/bl_power");
+  if (!bp.empty()) {
+    try {
+      if (std::stoi(bp) != 0) return false;
+    } catch (...) {}
+  }
+  return true;
+}
+
 static std::string findIioByName(const std::string& want) {
   DIR* d = opendir("/sys/bus/iio/devices");
   if (!d) return {};
@@ -129,16 +145,27 @@ int main(int argc, char** argv) {
 
   spx::SscSensor ssc("ambient_light");
   int logged = 0;
+  bool haveLast = false;
+  float lastLux = -1.0f;
   std::vector<spx::SscSample> batch;
 
   while (true) {
+    if (!probeOnly && !isScreenOn()) {
+      if (ssc.isOpen()) {
+        ssc.close(true);
+        haveLast = false;
+      }
+      sleep(1);
+      continue;
+    }
+
     if (!ssc.isOpen()) {
       if (!ssc.open(2000)) {
         if (probeOnly) { std::fprintf(stderr, "A51_ALS: open ambient_light failed\n"); return 1; }
         sleep(2);
         continue;
       }
-      if (!ssc.configure(2.0f, 0)) {
+      if (!ssc.configure(1.0f, 0)) {
         std::fprintf(stderr, "A51_ALS: ambient_light rate config failed, retrying\n");
         ssc.close(true);
         if (probeOnly) return 1;
@@ -146,13 +173,15 @@ int main(int argc, char** argv) {
         continue;
       }
       ssc.configureOnChange();
-      std::printf("A51_ALS: subscribed to SLPI ambient_light (513+514)\n");
+      haveLast = false;
+      std::printf("A51_ALS: subscribed to SLPI ambient_light (513@1Hz+514 nowakeup)\n");
     }
 
-    int n = ssc.readBatch(batch, 3000);
+    int n = ssc.readBatch(batch, 1500);
     if (n < 0) {
       std::fprintf(stderr, "A51_ALS: readBatch error %d, reconnecting\n", n);
       ssc.close(true);
+      haveLast = false;
       if (probeOnly) return 1;
       sleep(1);
       continue;
@@ -174,6 +203,11 @@ int main(int argc, char** argv) {
     }
     if (!std::isfinite(lux) || lux < 0.0f) continue;
 
+    // Skip solver and sysfs write when ambient light is stable within 3% (min 0.5 lux)
+    if (haveLast && std::fabs(lux - lastLux) <= std::max(0.5f, lastLux * 0.03f)) {
+      continue;
+    }
+
     Reading r{};
     if (solveReading(cal, lux, r)) {
       std::ofstream out(setPath);
@@ -182,6 +216,8 @@ int main(int argc, char** argv) {
         std::snprintf(buf, sizeof(buf), "%d %d %d %d %d %.5f\n",
                       r.x, r.y, r.z, r.ir, r.gain, r.itime);
         out << buf;
+        lastLux = lux;
+        haveLast = true;
       }
       if (logged < 10) {
         std::printf("A51_ALS: slpi_lux=%.2f -> raw=%d gain=%d itime=%.5f achieved=%.2f\n",

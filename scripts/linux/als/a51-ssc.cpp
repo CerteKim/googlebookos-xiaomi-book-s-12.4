@@ -293,7 +293,7 @@ bool SscSensor::configure(float hz,uint32_t batchPeriodUs){
 }
 bool SscSensor::configureOnChange(){
  if(fd<0)return false;
- if(!send(514,{},kSscDeliveryWakeup,0))return false;
+ if(!send(514,{},kSscDeliveryNoWakeup,0))return false;
  streaming=true;return true;
 }
 bool SscSensor::rate(float hz){return configure(hz,0);}

@@ -466,7 +466,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	static CHAR16 options_nvme[] =
 		L"console=tty0 loglevel=6 acpi=off efi=novamap "
 		L"clk_ignore_unused pd_ignore_unused nohibernate panic=0 "
-		L"nvme_core.default_ps_max_latency_us=0 nvme_core.io_timeout=10 "
+		L"nvme_core.default_ps_max_latency_us=25000 nvme_core.io_timeout=10 "
+		L"pcie_aspm.policy=powersupersave "
 		L"gbos.device=a51 gbos.storage=nvme gbos.payload=a51 "
 		L"sq2.native=ssd sq2.storage=nvme sq2.el2=1 "
 		L"sq2.video.c2=experimental sq2.video.autostart=1 "
