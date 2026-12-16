@@ -44,8 +44,10 @@
     - `A51-DualBoot-Installer.ps1`（Windows 11 原生 WPF 图形安装器）自动备份 GPT 与 UEFI 启动项，使用 Windows 原生 `Resize-Partition` 压缩 C 盘并创建独立 `A51ESP` + `super/metadata/misc/userdata`，绝不触碰原 Windows ESP；
     - 自研横屏 UEFI 图形双系统选单 `a51-bootmenu.efi`（音量键/方向键切换 + 5 秒自动启动 + GRUB 备用）；
     - 为 Linux 6.18.60 恢复 `&pcie2` 4-cell `iommu-map`（`0x1d00 / 0x1d01`），内置三星 NVMe EL2 秒进 Android 17，并固化首启 `Xiaomi Book S 12.4` 设备名与 `connect.rom.miui.com/generate_204` 网络连通性探测。
-- **尚未完成**：
-  - **有线 USB ADB**：尚未验证（无线 ADB 正常）。
+- **已实现待实机验证**：
+  - **有线 USB ADB / MTP**：已在 `Build-A51Kernel.sh` / `dts/` 启用 `usb_prim_dwc3` `dr_mode = "otg"` + `usb-role-switch`（默认 `host`）与 `USB_CONFIGFS_F_FS`，修复 `usb_prim_qmpphy` 供电对调，并在 `apply-device-info` 注入 `sys.usb.controller=a600000.usb`（无线 ADB 正常）。
+  - **触控笔 `ra9530-charger.ko`**：已通过 `Build-A51Stylus.sh` 集成 `CerteKim/ra9530-mainline` 驱动并在 `spx-sensors-boot` 自动加载。
+  - **前后摄切换 CCI I2C 重试**：已同步 `linux-a51` `5d594896` 的 `gc5035`/`s5k3l6`/`gt9769t` 瞬态 CCI I2C 错误重试修复。
 
 ## 安全状态
 

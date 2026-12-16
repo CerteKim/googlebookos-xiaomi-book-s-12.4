@@ -57,6 +57,11 @@ for attempt in $(seq 1 45); do
                 */nvme/*) ;;
                 *) continue ;;
             esac
+        elif grep -q 'gbos.storage=mmc' /proc/cmdline; then
+            case "$resolved" in
+                */mmc_host/*) ;;
+                *) continue ;;
+            esac
         else
             case "$resolved" in
                 */usb[0-9]*/*) ;;
@@ -447,7 +452,9 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
         assert density_line in di, "missing lcd_density anchor in apply-device-info"
         di = di.replace(
             density_line,
-            density_line + "\n        printf '\\n# Book S 12.4 panel is physically 1600x2560 portrait; default to landscape.\\nro.surface_flinger.primary_display_orientation=ORIENTATION_90\\n' >> \"$target\"",
+            density_line
+            + "\n        printf '\\n# Book S 12.4 panel is physically 1600x2560 portrait; default to landscape.\\nro.surface_flinger.primary_display_orientation=ORIENTATION_90\\n' >> \"$target\""
+            + "\n        printf '\\n# Book S 12.4 primary USB-C controller (usb_prim @ 0xa600000) for wired ADB/MTP.\\nsys.usb.controller=a600000.usb\\nsys.usb.configfs=1\\n' >> \"$target\"",
         )
         dev_info.write_text(di)
         os.chmod(dev_info, 0o755)
@@ -601,12 +608,18 @@ esac
             os.chmod(ap, 0o755)
             print(f"Patched {audio_bin}: Xiaomi Book 12.4")
 
-    # 3e1. Install 3.5mm Headset Jack watcher daemon + add TF card (sdhc_2) to vold storage.fstab
+    # 3e1. Install 3.5mm Headset Jack watcher + lid/keyboard-backlight watcher + add TF card (sdhc_2) to vold storage.fstab
     jack_bin = WORK / "out/audio/a51-jack-watch"
     if jack_bin.is_file():
         shutil.copy2(jack_bin, root / "bin/a51-jack-watch")
         os.chmod(root / "bin/a51-jack-watch", 0o755)
         print("Installed bin/a51-jack-watch (3.5mm headset jack auto-router)")
+
+    lid_kbd_bin = WORK / "out/power/a51-lid-kbd-watch"
+    if lid_kbd_bin.is_file():
+        shutil.copy2(lid_kbd_bin, root / "bin/a51-lid-kbd-watch")
+        os.chmod(root / "bin/a51-lid-kbd-watch", 0o755)
+        print("Installed bin/a51-lid-kbd-watch (SW_LID sleep/wake + USB 2717:5032 keyboard backlight suspend)")
 
     sfstab = root / "etc/sq2-usb/storage.fstab"
     if sfstab.is_file():
@@ -651,6 +664,13 @@ esac
         os.chmod(als_bin_dst, 0o755)
         print("Installed bin/a51-als-feeder")
 
+    stylus_ko = WORK / "out/stylus/ra9530-charger.ko"
+    if stylus_ko.is_file():
+        stylus_ko_dst = root / "etc/spx-sensors/modules/ra9530-charger.ko"
+        stylus_ko_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(stylus_ko, stylus_ko_dst)
+        print("Installed etc/spx-sensors/modules/ra9530-charger.ko")
+
     sb = root / "bin/spx-sensors-boot"
     if sb.is_file():
         sb.write_text(
@@ -664,6 +684,9 @@ esac
             "done\n"
             "if [ -f /etc/spx-sensors/modules/a51_als_bridge.ko ]; then\n"
             "    insmod /etc/spx-sensors/modules/a51_als_bridge.ko 2>/dev/null || true\n"
+            "fi\n"
+            "if [ -f /etc/spx-sensors/modules/ra9530-charger.ko ]; then\n"
+            "    insmod /etc/spx-sensors/modules/ra9530-charger.ko 2>/dev/null || true\n"
             "fi\n"
             "if [ -x /bin/a51-als-feeder ]; then\n"
             "    /bin/a51-als-feeder > /logs/a51-als-feeder.txt 2>&1 &\n"
@@ -835,13 +858,16 @@ esac
     )
     if old_fail in init_s:
         init_s = init_s.replace(old_fail, new_fail)
-    spx_typec_early = (
+    spx_typec_early_candidates = (
         "    insmod /etc/spx-typec/phy-spx-qmp-combo.ko >> /logs/spx-typec.txt 2>&1 || fail image-usb-phy\n"
-        "    /bin/spx-typec-early >> /logs/spx-typec.txt 2>&1 || fail typec-early"
+        "    /bin/spx-typec-early >> /logs/spx-typec.txt 2>&1 || fail typec-early",
+        "    insmod /etc/spx-typec/phy-spx-qmp-combo.ko >> /logs/spx-typec.txt 2>&1 || fail image-usb-phy\n"
+        "    /bin/spx-typec-early >> /logs/spx-typec.txt 2>&1 || echo SPX_TYPEC_EARLY_FAILED_NONFATAL",
     )
-    assert spx_typec_early in init_s, "missing spx-typec-early block in /init"
+    matched_typec = next((c for c in spx_typec_early_candidates if c in init_s), None)
+    assert matched_typec is not None, "missing spx-typec-early block in /init"
     init_s = init_s.replace(
-        spx_typec_early,
+        matched_typec,
         "    for m in typec phy-qcom-qmp-combo phy-qcom-snps-femto-v2 qcom-refgen-regulator; do\n"
         "        modprobe \"$m\" >> /logs/module-load.txt 2>&1 || true\n"
         "    done",
@@ -918,6 +944,7 @@ esac
         "for _d in /sys/bus/platform/devices/*.usb /sys/bus/platform/devices/xhci-hcd.*.auto /sys/bus/platform/devices/88e*.phy; do "
         "[ -w \"$_d/power/control\" ] && echo auto > \"$_d/power/control\" 2>/dev/null || true; done; "
         "[ -x /bin/a51-jack-watch ] && /bin/a51-jack-watch >/logs/a51-jack-watch.txt 2>&1 & "
+        "[ -x /bin/a51-lid-kbd-watch ] && /bin/a51-lid-kbd-watch >/logs/a51-lid-kbd-watch.txt 2>&1 & "
         "if [ -b /dev/block/by-name/A51SHARE ]; then "
         "SHARE_DEV=$(readlink -f /dev/block/by-name/A51SHARE); "
         "nsenter -t 1 -m -- /system/bin/mkdir -p /data/media/0/SharedWithWindows 2>/dev/null || true; "
@@ -989,7 +1016,8 @@ def patch_gpt_part4_name(img_path: Path, new_name: str = "A51ESP"):
 
 
 def main():
-    assert DONOR_IMG.is_file(), f"Missing {DONOR_IMG}"
+    if "--esp-only" not in sys.argv:
+        assert DONOR_IMG.is_file(), f"Missing {DONOR_IMG}"
     assert (KERNEL_OUT / "Image").is_file(), "Missing built a51 kernel Image"
     assert (KERNEL_OUT / "sc8180x-xiaomi-book-12.4.dtb").is_file(), "Missing a51 DTB"
     assert (GRUB_BLD / "grub-mkimage").is_file(), "Missing GRUB build"
@@ -1180,6 +1208,7 @@ def main():
 
     print("== 6. Copy to project artifacts/images/ and verify ==")
     dst_img = PROJ / "artifacts/images/a51-googlebookos-usb.img"
+    dst_img.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(OUT_IMG, dst_img)
     run(["python3", str(PROJ / "scripts/verify_image.py"), str(dst_img)])
     print("DONE:", dst_img)

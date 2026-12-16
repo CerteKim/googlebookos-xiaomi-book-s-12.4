@@ -473,7 +473,18 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 		L"sq2.video.c2=experimental sq2.video.autostart=1 "
 		L"sq2.audio=1 sq2.vulkan=mesa lsm=selinux enforcing=0 "
 		L"printk.devkmsg=on initrd=\\A51\\initramfs.cpio.gz";
-	BOOLEAN is_nvme = FALSE;
+	static CHAR16 options_mmc[] =
+		L"console=tty0 loglevel=6 acpi=off efi=novamap "
+		L"clk_ignore_unused pd_ignore_unused nohibernate panic=0 "
+		L"nvme_core.default_ps_max_latency_us=0 nvme_core.io_timeout=5 "
+		L"initcall_blacklist=nvme_init modprobe.blacklist=nvme "
+		L"gbos.device=a51 gbos.storage=mmc gbos.payload=a51 "
+		L"sq2.native=ssd sq2.storage=mmc sq2.el2=1 "
+		L"sq2.video.c2=experimental sq2.video.autostart=1 "
+		L"sq2.audio=1 sq2.vulkan=mesa lsm=selinux enforcing=0 "
+		L"printk.devkmsg=on initrd=\\A51\\initramfs.cpio.gz";
+	CHAR16 *chosen_opts = options_usb;
+	UINT32 chosen_opts_size = sizeof(options_usb);
 
 	InitializeLib(image, st);
 	Print(L"Xiaomi Book S 12.4 (a51) EL2 + Venus Launcher\n");
@@ -487,11 +498,20 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 
 	file = FileOpen(volume, L"\\A51\\NVME-BOOT.txt");
 	if (file) {
-		is_nvme = TRUE;
+		chosen_opts = options_nvme;
+		chosen_opts_size = sizeof(options_nvme);
 		FileClose(file);
 		Print(L"Storage mode: internal NVMe (dual-boot)\n");
 	} else {
-		Print(L"Storage mode: external USB\n");
+		file = FileOpen(volume, L"\\A51\\MMC-BOOT.txt");
+		if (file) {
+			chosen_opts = options_mmc;
+			chosen_opts_size = sizeof(options_mmc);
+			FileClose(file);
+			Print(L"Storage mode: microSD (mmcblk0)\n");
+		} else {
+			Print(L"Storage mode: external USB\n");
+		}
 	}
 
 	file = FileOpen(volume, L"\\A51\\sc8180x-xiaomi-book-12.4-el2.dtb");
@@ -543,8 +563,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	ret = uefi_call_wrapper(BS->HandleProtocol, 3, kernel, &loaded_guid, (void **)&loaded);
 	if (EFI_ERROR(ret))
 		return a51_stage_error(L"kernel handle", ret);
-	loaded->LoadOptions = is_nvme ? options_nvme : options_usb;
-	loaded->LoadOptionsSize = is_nvme ? sizeof(options_nvme) : sizeof(options_usb);
+	loaded->LoadOptions = chosen_opts;
+	loaded->LoadOptionsSize = chosen_opts_size;
 
 	volume = GetVolume(image);
 	if (!volume)
