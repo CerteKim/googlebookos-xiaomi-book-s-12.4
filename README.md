@@ -27,13 +27,13 @@
 | 内置 NVMe 单盘双系统 | ✅ 正常 | Windows 11 图形化双系统安装器（`A51-DualBoot-Installer.ps1`，支持自定义大小 `A51SHARE` exFAT 双系统共享分区）+ 横屏 UEFI 图形选单（`a51-bootmenu.efi`，音量键/方向键切换 + 5 秒自动启动）+ 4-cell `pcie2` `iommu-map` + EL2 模式默认启用 NVMe APST（`25000 us`）与 PCIe ASPM L1.2（`powersupersave`），不修改原 Windows ESP，支持一键卸载扩回 C 盘 |
 | TF 卡槽（microSD） | ✅ 正常 | 内核已启用 `CONFIG_MMC_SDHCI_PLTFM` + `CONFIG_MMC_SDHCI_MSM` + `CONFIG_MMC_CQHCI` 驱动设备树 `&sdhc_2`（`8804000.mmc`），在 `storage.fstab` 注册 `voldmanaged=sdcard1:auto`，并支持 `gbos.storage=mmc` 直接从 `mmcblk0` 启动 Android 17（已实机验证） |
 | 触控笔（小米灵感触控笔） | 🧪 已实现（待实测） | Linux/Android 已识别 Himax 数字化仪 `/dev/input/event5`（`hid-over-i2c 4858:121A Stylus`，含压感/倾角/90° 旋转），已集成侧边磁吸无线充电与霍尔停靠驱动 `ra9530-charger.ko`（`scripts/linux/Build-A51Stylus.sh`，上游 `CerteKim/ra9530-mainline`，绑定 `pen_charger: charger@3b`），待实机验证满电笔配对与 Android 书写 |
+| 有线 USB ADB / MTP | ✅ 正常 | `&usb_prim_dwc3` 启用 `dr_mode = "otg"` + `usb-role-switch`（修复 `&usb_prim_qmpphy` 供电对调）+ `a51-usb-gadget-watch` 自动在 Type-C `device`（绑定 `a600000.usb` `g1/UDC`）与 `host` 间切换，3.0 Type-C 线实机有线 ADB 已验证正常 |
 | 3.5mm 耳机孔 | ✅ 正常 | WCD9340 MBHC（`normally-closed` 设备树配置）+ 零轮询静态守护程序 `a51-jack-watch` 监听 `/dev/input/event6`（`SW_HEADPHONE_INSERT`），插入/拔出 3.5mm 耳机时自动在双扬声器与 WCD9340 `HPHL/HPHR` 之间无爆音切换（已实机验证） |
 
 ## 已知限制与待适配项（TODO）
 
 - **TF 卡（microSD）**：控制器与 `vold` 挂载配置已合入主线（`/sys/class/mmc_host/mmc0` 已上线），待有实体 TF 卡的用户实机反馈验证。
 - **触控笔**：已集成 `renesas,ra9530` 驱动（`Build-A51Stylus.sh`）并自动随 `spx-sensors-boot` 加载，待实机验证磁吸充电唤醒及 `/dev/input/event5` 上报情况。
-- **有线 USB ADB / MTP**：已将 `&usb_prim_dwc3` 切换为 `dr_mode = "otg"` + `usb-role-switch`（默认 `host`），修复 `&usb_prim_qmpphy` 的 `vdda-phy/vdda-pll` 供电对调，启用 `USB_DWC3_DUAL_ROLE` / `USB_CONFIGFS_F_FS` 并注入 `sys.usb.controller=a600000.usb`，待实机回归验证有线 ADB / MTP 与外置 USB 启动兼容性。
 - **录屏硬件编码 & AV1 硬解**：系统原生录屏功能已修复可用，但 GooglebookOS 上游目前仅提供 OMX 视频硬解（`libOmxVdec.so`）、未提供 Venus 硬件编码器，因此录屏与录像目前走 `c2.android.avc.encoder` CPU 软编；SC8180X 硬件本身不支持 AV1 硬解。
 - **录屏或开启悬浮窗时无法打开开始菜单**：Android 17 `mica 286.R2` 上游 `NexusLauncher`（`TaskbarOverlayController`）存在已知问题——系统录屏进行中，或存在获得「显示在其他应用上层（`SYSTEM_ALERT_WINDOW`）」权限的悬浮窗应用时，点击开始菜单无法弹出/会被立即收起；结束录屏或关闭对应应用的悬浮窗权限后可恢复（若偶发仍打不开，强行停止桌面启动器即可恢复）。
 - **充电上限 80% 开关**：SC8180X 闭源 ADSP 固件不支持较新平台的 `BATTMGR_CHG_CTRL_LIMIT_EN` 停充指令，系统设置中的 80% 充电优化开关不会截断充电。
