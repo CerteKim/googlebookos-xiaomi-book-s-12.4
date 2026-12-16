@@ -28,7 +28,13 @@ mkdir -p "$OUT" "$WORK/out"
 
 cd "$KDIR"
 
-echo "== 0. sync Book S device tree into the kernel tree =="
+echo "== 0a. Book S DSI PHY + single-slice DSC + board patches + QTI DPU/A680 =="
+bash "$SCRIPT_DIR/Port-A51DsiPhyFix.sh" | tail -4 || exit 1
+bash "$SCRIPT_DIR/Port-A51DscFix.sh" | tail -4 || exit 1
+bash "$SCRIPT_DIR/Port-A51BoardPatches.sh" | tail -4 || exit 1
+python3 "$SCRIPT_DIR/Port-A51QtiDisplayAndGpu.py" | tail -4 || exit 1
+
+echo "== 0b. sync Book S device tree into the kernel tree =="
 REFDTS="${REFDTS:-$WORK/ref/linux-a51/arch/arm64/boot/dts/qcom}"
 REFDTSTREE="${REFDTSTREE:-$WORK/ref/linux-a51-tree/arch/arm64/boot/dts/qcom}"
 KDTS=arch/arm64/boot/dts/qcom
@@ -108,6 +114,34 @@ old_mbhc = "\t\t\t\tqcom,micbias4-microvolt = <1800000>;\n\t\t\t\tqcom,mbhc-butt
 new_mbhc = "\t\t\t\tqcom,micbias4-microvolt = <1800000>;\n\t\t\t\tqcom,hphl-jack-type-normally-closed;\n\t\t\t\tqcom,ground-jack-type-normally-closed;\n\t\t\t\tqcom,mbhc-buttons-vthreshold-microvolt ="
 if "qcom,hphl-jack-type-normally-closed;" not in s and old_mbhc in s:
     p.write_text(s.replace(old_mbhc, new_mbhc, 1))
+# Fix swapped usb_prim_qmpphy regulator rails (0.88V phy / 1.2V pll) and enable
+# USB dual-role (OTG + usb-role-switch, defaulting to host) on usb_prim_dwc3 so
+# Type-C supports wired ADB/MTP peripheral mode when connected to a host PC
+# while remaining host by default for USB boot media and hubs.
+s = p.read_text()
+old_qmp = (
+    "&usb_prim_qmpphy {\n"
+    "\tvdda-phy-supply = <&vreg_l3c_1p2>;\n"
+    "\tvdda-pll-supply = <&vreg_l5e_0p88>;"
+)
+new_qmp = (
+    "&usb_prim_qmpphy {\n"
+    "\tvdda-phy-supply = <&vreg_l5e_0p88>;\n"
+    "\tvdda-pll-supply = <&vreg_l3c_1p2>;"
+)
+if old_qmp in s:
+    s = s.replace(old_qmp, new_qmp, 1)
+old_dwc3 = "&usb_prim_dwc3 {\n\tdr_mode = \"host\";\n};"
+new_dwc3 = (
+    "&usb_prim_dwc3 {\n"
+    "\tdr_mode = \"otg\";\n"
+    "\tusb-role-switch;\n"
+    "\trole-switch-default-mode = \"host\";\n"
+    "};"
+)
+if old_dwc3 in s:
+    s = s.replace(old_dwc3, new_dwc3, 1)
+p.write_text(s)
 PY
 if ! grep -q "sc8180x-xiaomi-book-12.4" "$KDTS/Makefile"; then
   echo "adding DTB to qcom Makefile"
@@ -132,12 +166,6 @@ DTS
 if ! grep -q "sc8180x-xiaomi-book-12.4-nogpu" "$KDTS/Makefile"; then
   sed -i "s|^dtb-\$(CONFIG_ARCH_QCOM) += sc8180x-xiaomi-book-12.4.dtb$|dtb-\$(CONFIG_ARCH_QCOM) += sc8180x-xiaomi-book-12.4.dtb\ndtb-\$(CONFIG_ARCH_QCOM) += sc8180x-xiaomi-book-12.4-nogpu.dtb|" "$KDTS/Makefile"
 fi
-
-echo "== 0b. Book S DSI PHY + single-slice DSC + board patches + QTI DPU/A680 =="
-bash "$SCRIPT_DIR/Port-A51DsiPhyFix.sh" | tail -4
-bash "$SCRIPT_DIR/Port-A51DscFix.sh" | tail -4
-bash "$SCRIPT_DIR/Port-A51BoardPatches.sh" | tail -4
-python3 "$SCRIPT_DIR/Port-A51QtiDisplayAndGpu.py" | tail -4
 
 echo "== 1. base config =="
 if [ ! -f .config ] || [ "${1:-}" = "--clean-config" ]; then
@@ -194,7 +222,12 @@ $SC --file .config --enable USB_XHCI_HCD
 $SC --file .config --enable USB_XHCI_PCI
 $SC --file .config --enable USB_XHCI_PLATFORM
 $SC --file .config --enable USB_DWC3
+$SC --file .config --enable USB_DWC3_DUAL_ROLE
 $SC --file .config --enable USB_DWC3_QCOM
+$SC --file .config --enable USB_ROLE_SWITCH
+$SC --file .config --enable USB_GADGET
+$SC --file .config --enable USB_CONFIGFS
+$SC --file .config --enable USB_CONFIGFS_F_FS
 $SC --file .config --enable TYPEC
 $SC --file .config --enable PHY_QCOM_QMP_COMBO
 $SC --file .config --enable PHY_QCOM_USB_SNPS_FEMTO_V2
