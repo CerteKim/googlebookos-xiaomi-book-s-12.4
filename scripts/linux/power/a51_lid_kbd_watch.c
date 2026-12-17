@@ -342,6 +342,54 @@ static int open_uevent_socket(void) {
     return fd;
 }
 
+static int find_stylus_inhibit_path(char *out, size_t out_sz) {
+    DIR *d = opendir("/sys/class/input");
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "input", 5) != 0) continue;
+        char name_path[320], name[128] = "";
+        snprintf(name_path, sizeof(name_path), "/sys/class/input/%s/name", de->d_name);
+        if (read_sysfs_str(name_path, name, sizeof(name)) == 0 &&
+            strcmp(name, "hid-over-i2c 4858:121A Stylus") == 0) {
+            snprintf(out, out_sz, "/sys/class/input/%s/inhibited", de->d_name);
+            closedir(d);
+            return path_exists(out) ? 0 : -1;
+        }
+    }
+    closedir(d);
+    return -1;
+}
+
+static void sync_stylus_dock_gate(void) {
+    /* While the Xiaomi Smart Pen is docked on RA9530 (1-003b), it sits inside
+     * the HIMX1234 digitizer's sensing zone and emits ghost BTN_TOOL_PEN hover
+     * events (which warp the cursor awake and wake Android during sleep).
+     * Inhibit the Stylus input node natively via sysfs while pen_present == 1. */
+    char present[16] = "";
+    if (read_sysfs_str("/sys/bus/i2c/devices/1-003b/pen_present", present, sizeof(present)) != 0)
+        return;
+    int want = (present[0] == '1') ? 1 : (present[0] == '0') ? 0 : -1;
+    if (want < 0) return;
+
+    char inh_path[340], cur[16] = "";
+    if (find_stylus_inhibit_path(inh_path, sizeof(inh_path)) != 0) return;
+    if (read_sysfs_str(inh_path, cur, sizeof(cur)) == 0 && atoi(cur) == want) return;
+
+    int rc = write_sysfs_str(inh_path, want ? "1\n" : "0\n");
+    klog("a51-lid-kbd-watch: stylus pen_present=%d -> %s=%d (rc=%d)\n",
+         want, inh_path, want, rc);
+}
+
+static int open_pen_present_notify(void) {
+    int fd = open("/sys/bus/i2c/devices/1-003b/pen_present", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char dummy[32];
+        (void)read(fd, dummy, sizeof(dummy));
+    }
+    return fd;
+}
+
 static int open_backlight_notify(void) {
     int fd = open("/sys/class/backlight/backlight/actual_brightness", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -376,10 +424,11 @@ int main(void) {
     }
 
     int bl_fd = open_backlight_notify();
+    int pen_fd = open_pen_present_notify();
     int nl_fd = open_uevent_socket();
     int in_fd = g_usb_otg_enabled ? open_settings_inotify() : -1;
-    klog("a51-lid-kbd-watch: event-driven mode (lid_fd=%d bl_fd=%d nl_fd=%d in_fd=%d usb_otg=%d)\n",
-         lid_fd, bl_fd, nl_fd, in_fd, g_usb_otg_enabled);
+    klog("a51-lid-kbd-watch: event-driven mode (lid_fd=%d bl_fd=%d pen_fd=%d nl_fd=%d in_fd=%d usb_otg=%d)\n",
+         lid_fd, bl_fd, pen_fd, nl_fd, in_fd, g_usb_otg_enabled);
 
     int lid_closed = 0;
     if (lid_fd >= 0) {
@@ -397,12 +446,13 @@ int main(void) {
         last_want_kbd = want_kbd;
         set_kbd_active(want_kbd);
         sync_usb_gadget();
+        sync_stylus_dock_gate();
     }
 
     for (;;) {
-        struct pollfd pfds[4];
+        struct pollfd pfds[5];
         int nfds = 0;
-        int idx_lid = -1, idx_bl = -1, idx_nl = -1, idx_in = -1;
+        int idx_lid = -1, idx_bl = -1, idx_pen = -1, idx_nl = -1, idx_in = -1;
 
         if (lid_fd >= 0) {
             idx_lid = nfds;
@@ -414,6 +464,13 @@ int main(void) {
         if (bl_fd >= 0) {
             idx_bl = nfds;
             pfds[nfds].fd = bl_fd;
+            pfds[nfds].events = POLLPRI | POLLERR;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (pen_fd >= 0) {
+            idx_pen = nfds;
+            pfds[nfds].fd = pen_fd;
             pfds[nfds].events = POLLPRI | POLLERR;
             pfds[nfds].revents = 0;
             nfds++;
@@ -446,6 +503,7 @@ int main(void) {
 
         int check_kbd = 0;
         int check_usb = 0;
+        int check_pen = 0;
 
         if (idx_lid >= 0 && (pfds[idx_lid].revents & POLLIN)) {
             struct input_event ev;
@@ -467,6 +525,13 @@ int main(void) {
             check_kbd = 1;
         }
 
+        if (idx_pen >= 0 && (pfds[idx_pen].revents & (POLLPRI | POLLERR))) {
+            char dummy[32];
+            (void)lseek(pen_fd, 0, SEEK_SET);
+            (void)read(pen_fd, dummy, sizeof(dummy));
+            check_pen = 1;
+        }
+
         if (idx_nl >= 0 && (pfds[idx_nl].revents & POLLIN)) {
             char buf[2048];
             ssize_t n = recv(nl_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
@@ -478,6 +543,9 @@ int main(void) {
                 }
                 if (strstr(buf, "SUBSYSTEM=backlight") != NULL) {
                     check_kbd = 1;
+                }
+                if (strstr(buf, "SUBSYSTEM=input") != NULL) {
+                    check_pen = 1;
                 }
                 if (strstr(buf, "SUBSYSTEM=typec") != NULL ||
                     strstr(buf, "SUBSYSTEM=udc") != NULL ||
@@ -510,10 +578,14 @@ int main(void) {
         if (check_usb) {
             sync_usb_gadget();
         }
+        if (check_pen) {
+            sync_stylus_dock_gate();
+        }
     }
 
     if (in_fd >= 0) close(in_fd);
     if (nl_fd >= 0) close(nl_fd);
+    if (pen_fd >= 0) close(pen_fd);
     if (bl_fd >= 0) close(bl_fd);
     if (lid_fd >= 0) close(lid_fd);
     return 0;
