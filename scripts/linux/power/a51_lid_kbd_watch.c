@@ -1,29 +1,34 @@
 /*
- * Xiaomi Book S 12.4 (a51) Lid Switch & Magnetic Keyboard Backlight daemon.
+ * Xiaomi Book S 12.4 (a51) Zero-Polling Power, Lid & USB OTG Daemon.
  *
- * 1. Watches /dev/input/event* carrying EV_SW SW_LID (gpio-keys hall sensor):
- *    - Lid closed (SW_LID=1) -> /system/bin/cmd input keyevent SLEEP (223)
- *    - Lid opened (SW_LID=0) -> /system/bin/cmd input keyevent WAKEUP (224)
- *    (AOSP generic overlay leaves config_lidControlsSleep=false, so SW_LID
- *     alone does not put the display to sleep.)
- *
- * 2. Watches panel backlight (/sys/class/backlight/backlight/{brightness,bl_power}):
- *    - Screen off or lid closed -> deconfigures/suspends SINO WEALTH cover
- *      keyboard (USB 2717:5032) via sysfs authorized=0 + power/control=auto +
- *      power/wakeup=disabled so the keyboard backlight turns off immediately
- *      even under GooglebookOS suspend.screen_only=Y.
- *    - Screen on and lid open -> restores authorized=1 + power/control=on.
+ * Purely event-driven via poll(..., -1) — 0 periodic wakeups while idle:
+ *   1. gpio-keys evdev (POLLIN):
+ *      - SW_LID=1 -> /system/bin/cmd input keyevent SLEEP (223)
+ *      - SW_LID=0 -> /system/bin/cmd input keyevent WAKEUP (224)
+ *   2. /sys/class/backlight/backlight/actual_brightness (POLLPRI):
+ *      - Screen off or lid closed -> suspend USB 2717:5032 cover keyboard
+ *        (power/wakeup=disabled, power/control=auto, authorized=0) so keyboard
+ *        backlight turns off immediately under suspend.screen_only=Y.
+ *      - Screen on and lid open -> restore authorized=1, power/control=on.
+ *   3. NETLINK_KOBJECT_UEVENT (POLLIN):
+ *      - Backlight uevents (backup for screen-on/off transitions).
+ *      - Type-C / power_supply / udc uevents -> bridge pmic_glink_ucsi port0
+ *        data_role to a600000.usb-role-switch + Android g1 configfs ADB
+ *        (disabled when booted with gbos.storage=usb).
  */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/netlink.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -48,7 +53,6 @@ static void klog(const char *fmt, ...) {
     int lfd = open("/media/esp/a51-logs/lid-kbd.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (lfd >= 0) {
         (void)write(lfd, buf, (size_t)n);
-        fsync(lfd);
         close(lfd);
     }
 }
@@ -72,6 +76,11 @@ static int write_sysfs_str(const char *path, const char *val) {
     ssize_t n = write(fd, val, strlen(val));
     close(fd);
     return (n < 0) ? -1 : 0;
+}
+
+static int path_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
 }
 
 static int is_screen_on(void) {
@@ -137,6 +146,147 @@ static void set_kbd_active(int active) {
     }
 }
 
+static void run_android_async(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        pid_t pid2 = fork();
+        if (pid2 == 0) {
+            char *const envp[] = {
+                "PATH=/system/bin:/system/xbin",
+                "ANDROID_ROOT=/system",
+                "ANDROID_DATA=/data",
+                NULL
+            };
+            execve("/bin/busybox", argv, envp);
+            _exit(127);
+        }
+        _exit(0);
+    } else if (pid > 0) {
+        int status = 0;
+        (void)waitpid(pid, &status, 0);
+    }
+}
+
+static int run_android_capture(char *const argv[], char *out, size_t out_sz) {
+    int pfd[2];
+    if (pipe(pfd) < 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *const envp[] = {
+            "PATH=/system/bin:/system/xbin",
+            "ANDROID_ROOT=/system",
+            "ANDROID_DATA=/data",
+            NULL
+        };
+        execve("/bin/busybox", argv, envp);
+        _exit(127);
+    }
+    close(pfd[1]);
+    ssize_t total = 0;
+    if (pid > 0) {
+        while (total < (ssize_t)out_sz - 1) {
+            ssize_t n = read(pfd[0], out + total, out_sz - 1 - (size_t)total);
+            if (n <= 0) break;
+            total += n;
+        }
+        int status = 0;
+        (void)waitpid(pid, &status, 0);
+    }
+    close(pfd[0]);
+    out[total] = '\0';
+    while (total > 0 && (out[total - 1] == '\n' || out[total - 1] == '\r' || out[total - 1] == ' ')) {
+        out[--total] = '\0';
+    }
+    return 0;
+}
+
+static void handle_lid_change(int closed) {
+    int screen_on = is_screen_on();
+    klog("a51-lid-kbd-watch: SW_LID=%d (screen_on=%d) -> cmd input keyevent %s\n",
+         closed, screen_on, closed ? "SLEEP(223)" : "WAKEUP(224)");
+    char *const argv[] = {
+        "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
+        "/system/bin/cmd", "input", "keyevent", closed ? "223" : "224", NULL
+    };
+    run_android_async(argv);
+}
+
+static int g_usb_otg_enabled = 1;
+static int g_last_usb_mode = -1; /* 0=host, 1=device */
+
+static void sync_usb_gadget(void) {
+    if (!g_usb_otg_enabled) return;
+
+    const char *role_node = "/sys/class/usb_role/a600000.usb-role-switch/role";
+    const char *g1_udc = "/proc/1/root/config/usb_gadget/g1/UDC";
+
+    int partner = path_exists("/sys/class/typec/port0/port0-partner");
+    char vbus[16] = "0", drole[64] = "", cur_role[32] = "host";
+    (void)read_sysfs_str("/sys/class/power_supply/qcom-battmgr-usb/online", vbus, sizeof(vbus));
+    (void)read_sysfs_str("/sys/class/typec/port0/data_role", drole, sizeof(drole));
+    (void)read_sysfs_str(role_node, cur_role, sizeof(cur_role));
+
+    int want_dev = ((partner || vbus[0] == '1') && strstr(drole, "[device]") != NULL) ? 1 : 0;
+
+    if (want_dev) {
+        if (strcmp(cur_role, "device") != 0) {
+            klog("a51-lid-kbd-watch: usb partner=%d vbus=%s drole=%s -> role=device\n",
+                 partner, vbus, drole);
+            (void)write_sysfs_str(role_node, "device\n");
+            for (int i = 0; i < 20 && !path_exists("/sys/class/udc/a600000.usb"); i++) {
+                usleep(100000);
+            }
+        }
+        if (path_exists("/sys/class/udc/a600000.usb") &&
+            path_exists("/proc/1/root/config/usb_gadget/g1")) {
+            char cur_udc[64] = "";
+            (void)read_sysfs_str(g1_udc, cur_udc, sizeof(cur_udc));
+            if (strcmp(cur_udc, "a600000.usb") != 0 && g_last_usb_mode != 1) {
+                char adb_en[16] = "0";
+                char *const get_adb[] = {
+                    "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
+                    "/system/bin/settings", "get", "global", "adb_enabled", NULL
+                };
+                (void)run_android_capture(get_adb, adb_en, sizeof(adb_en));
+                if (adb_en[0] == '1') {
+                    klog("a51-lid-kbd-watch: binding g1 UDC=a600000.usb cfg=adb\n");
+                    char *const bind_cmd[] = {
+                        "/bin/busybox", "sh", "-c",
+                        "/bin/busybox nsenter -t 1 -m -r -- /system/bin/setprop sys.usb.configfs 1; "
+                        "/bin/busybox nsenter -t 1 -m -r -- /system/bin/setprop sys.usb.controller a600000.usb; "
+                        "/bin/busybox nsenter -t 1 -m -r -- /system/bin/setprop sys.usb.config none; "
+                        "sleep 1; "
+                        "/bin/busybox nsenter -t 1 -m -r -- /system/bin/setprop sys.usb.config adb",
+                        NULL
+                    };
+                    run_android_async(bind_cmd);
+                }
+                g_last_usb_mode = 1;
+            }
+        }
+    } else if (strcmp(cur_role, "device") == 0 || g_last_usb_mode != 0) {
+        if (strcmp(cur_role, "device") == 0) {
+            klog("a51-lid-kbd-watch: usb partner=%d vbus=%s drole=%s -> role=host\n",
+                 partner, vbus, drole);
+            char *const unbind_cmd[] = {
+                "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
+                "/system/bin/setprop", "sys.usb.config", "none", NULL
+            };
+            run_android_async(unbind_cmd);
+            (void)write_sysfs_str(role_node, "host\n");
+        }
+        g_last_usb_mode = 0;
+    }
+}
+
 static int open_lid_evdev(void) {
     DIR *d = opendir("/dev/input");
     if (!d) return -1;
@@ -168,45 +318,47 @@ static int open_lid_evdev(void) {
     return -1;
 }
 
-static void send_android_keyevent(const char *keycode) {
-    pid_t pid = fork();
-    if (pid == 0) {
-        /* Double-fork so the poll loop never blocks waiting for Android cmd. */
-        pid_t pid2 = fork();
-        if (pid2 == 0) {
-            char *const argv[] = {
-                "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
-                "/system/bin/cmd", "input", "keyevent", (char *)keycode, NULL
-            };
-            char *const envp[] = {
-                "PATH=/system/bin:/system/xbin",
-                "ANDROID_ROOT=/system",
-                "ANDROID_DATA=/data",
-                NULL
-            };
-            execve("/bin/busybox", argv, envp);
-            _exit(127);
-        }
-        _exit(0);
-    } else if (pid > 0) {
-        int status = 0;
-        (void)waitpid(pid, &status, 0);
+static int open_uevent_socket(void) {
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    if (fd < 0) return -1;
+    struct sockaddr_nl sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nl_family = AF_NETLINK;
+    sa.nl_pid = (unsigned int)getpid();
+    sa.nl_groups = 1;
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return -1;
     }
+    return fd;
 }
 
-static void handle_lid_change(int closed) {
-    int screen_on = is_screen_on();
-    klog("a51-lid-kbd-watch: SW_LID=%d (screen_on=%d) -> cmd input keyevent %s\n",
-         closed, screen_on, closed ? "SLEEP(223)" : "WAKEUP(224)");
-    send_android_keyevent(closed ? "223" : "224");
+static int open_backlight_notify(void) {
+    int fd = open("/sys/class/backlight/backlight/actual_brightness", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char dummy[32];
+        (void)read(fd, dummy, sizeof(dummy));
+    }
+    return fd;
 }
 
 int main(void) {
+    char cmdline[1024] = "";
+    if (read_sysfs_str("/proc/cmdline", cmdline, sizeof(cmdline)) == 0 &&
+        strstr(cmdline, "gbos.storage=usb") != NULL) {
+        g_usb_otg_enabled = 0;
+    }
+
     int lid_fd = -1;
     for (int i = 0; i < 60 && lid_fd < 0; i++) {
         lid_fd = open_lid_evdev();
         if (lid_fd < 0) sleep(1);
     }
+
+    int bl_fd = open_backlight_notify();
+    int nl_fd = open_uevent_socket();
+    klog("a51-lid-kbd-watch: event-driven mode (lid_fd=%d bl_fd=%d nl_fd=%d usb_otg=%d)\n",
+         lid_fd, bl_fd, nl_fd, g_usb_otg_enabled);
 
     int lid_closed = 0;
     if (lid_fd >= 0) {
@@ -216,54 +368,112 @@ int main(void) {
             lid_closed = (sw_bits[SW_LID / 8] >> (SW_LID % 8)) & 1;
             klog("a51-lid-kbd-watch: initial SW_LID=%d\n", lid_closed);
         }
-    } else {
-        klog("a51-lid-kbd-watch: SW_LID evdev not found; running keyboard backlight watcher only\n");
     }
 
     int last_want_kbd = -1;
+    {
+        int want_kbd = (is_screen_on() && !lid_closed) ? 1 : 0;
+        last_want_kbd = want_kbd;
+        set_kbd_active(want_kbd);
+        sync_usb_gadget();
+    }
+
     for (;;) {
+        struct pollfd pfds[3];
+        int nfds = 0;
+        int idx_lid = -1, idx_bl = -1, idx_nl = -1;
+
         if (lid_fd >= 0) {
-            struct pollfd pfd;
-            pfd.fd = lid_fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            int prc = poll(&pfd, 1, 500);
-            if (prc > 0 && (pfd.revents & POLLIN)) {
-                struct input_event ev;
-                ssize_t n = read(lid_fd, &ev, sizeof(ev));
-                if (n == (ssize_t)sizeof(ev) && ev.type == EV_SW && ev.code == SW_LID) {
-                    int closed = ev.value ? 1 : 0;
-                    if (closed != lid_closed) {
-                        lid_closed = closed;
-                        handle_lid_change(lid_closed);
-                    }
-                }
-            }
-            /* Also re-check EVIOCGSW in case an event was coalesced. */
-            unsigned char sw_bits[(SW_MAX / 8) + 1];
-            memset(sw_bits, 0, sizeof(sw_bits));
-            if (ioctl(lid_fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
-                int closed = (sw_bits[SW_LID / 8] >> (SW_LID % 8)) & 1;
+            idx_lid = nfds;
+            pfds[nfds].fd = lid_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (bl_fd >= 0) {
+            idx_bl = nfds;
+            pfds[nfds].fd = bl_fd;
+            pfds[nfds].events = POLLPRI | POLLERR;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (nl_fd >= 0) {
+            idx_nl = nfds;
+            pfds[nfds].fd = nl_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (nfds == 0) {
+            pause();
+            continue;
+        }
+
+        /* Infinite timeout (-1): zero periodic CPU wakeups! */
+        int prc = poll(pfds, (nfds_t)nfds, -1);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        int check_kbd = 0;
+        int check_usb = 0;
+
+        if (idx_lid >= 0 && (pfds[idx_lid].revents & POLLIN)) {
+            struct input_event ev;
+            ssize_t n = read(lid_fd, &ev, sizeof(ev));
+            if (n == (ssize_t)sizeof(ev) && ev.type == EV_SW && ev.code == SW_LID) {
+                int closed = ev.value ? 1 : 0;
                 if (closed != lid_closed) {
                     lid_closed = closed;
                     handle_lid_change(lid_closed);
+                    check_kbd = 1;
                 }
             }
-        } else {
-            usleep(500000);
         }
 
-        int screen_on = is_screen_on();
-        int want_kbd = (screen_on && !lid_closed) ? 1 : 0;
-        if (want_kbd != last_want_kbd) {
-            last_want_kbd = want_kbd;
-            set_kbd_active(want_kbd);
-        } else if (!want_kbd) {
-            /* Keep keyboard suspended if hot-plugged while screen is off. */
-            set_kbd_active(0);
+        if (idx_bl >= 0 && (pfds[idx_bl].revents & (POLLPRI | POLLERR))) {
+            char dummy[32];
+            (void)lseek(bl_fd, 0, SEEK_SET);
+            (void)read(bl_fd, dummy, sizeof(dummy));
+            check_kbd = 1;
+        }
+
+        if (idx_nl >= 0 && (pfds[idx_nl].revents & POLLIN)) {
+            char buf[2048];
+            ssize_t n = recv(nl_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+            if (n > 0) {
+                buf[n] = '\0';
+                /* Netlink uevent messages are NUL-separated key=value strings. */
+                for (ssize_t i = 0; i < n; i++) {
+                    if (buf[i] == '\0') buf[i] = '\n';
+                }
+                if (strstr(buf, "SUBSYSTEM=backlight") != NULL) {
+                    check_kbd = 1;
+                }
+                if (strstr(buf, "SUBSYSTEM=typec") != NULL ||
+                    strstr(buf, "SUBSYSTEM=power_supply") != NULL ||
+                    strstr(buf, "SUBSYSTEM=udc") != NULL ||
+                    strstr(buf, "SUBSYSTEM=usb_role") != NULL) {
+                    check_usb = 1;
+                }
+            }
+        }
+
+        if (check_kbd) {
+            int want_kbd = (is_screen_on() && !lid_closed) ? 1 : 0;
+            if (want_kbd != last_want_kbd) {
+                last_want_kbd = want_kbd;
+                set_kbd_active(want_kbd);
+            }
+        }
+        if (check_usb) {
+            sync_usb_gadget();
         }
     }
 
+    if (nl_fd >= 0) close(nl_fd);
+    if (bl_fd >= 0) close(bl_fd);
     if (lid_fd >= 0) close(lid_fd);
     return 0;
 }
