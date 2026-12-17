@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -220,7 +221,7 @@ static void handle_lid_change(int closed) {
 }
 
 static int g_usb_otg_enabled = 1;
-static int g_last_usb_mode = -1; /* 0=host, 1=device */
+static int g_last_usb_bound = 0; /* 1 when adb bound on a600000.usb */
 
 static void sync_usb_gadget(void) {
     if (!g_usb_otg_enabled) return;
@@ -249,14 +250,14 @@ static void sync_usb_gadget(void) {
             path_exists("/proc/1/root/config/usb_gadget/g1")) {
             char cur_udc[64] = "";
             (void)read_sysfs_str(g1_udc, cur_udc, sizeof(cur_udc));
-            if (strcmp(cur_udc, "a600000.usb") != 0 && g_last_usb_mode != 1) {
-                char adb_en[16] = "0";
-                char *const get_adb[] = {
-                    "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
-                    "/system/bin/settings", "get", "global", "adb_enabled", NULL
-                };
-                (void)run_android_capture(get_adb, adb_en, sizeof(adb_en));
-                if (adb_en[0] == '1') {
+            char adb_en[16] = "0";
+            char *const get_adb[] = {
+                "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
+                "/system/bin/settings", "get", "global", "adb_enabled", NULL
+            };
+            (void)run_android_capture(get_adb, adb_en, sizeof(adb_en));
+            if (adb_en[0] == '1') {
+                if (strcmp(cur_udc, "a600000.usb") != 0 || !g_last_usb_bound) {
                     klog("a51-lid-kbd-watch: binding g1 UDC=a600000.usb cfg=adb\n");
                     char *const bind_cmd[] = {
                         "/bin/busybox", "sh", "-c",
@@ -268,11 +269,19 @@ static void sync_usb_gadget(void) {
                         NULL
                     };
                     run_android_async(bind_cmd);
+                    g_last_usb_bound = 1;
                 }
-                g_last_usb_mode = 1;
+            } else if (g_last_usb_bound || strcmp(cur_udc, "a600000.usb") == 0) {
+                klog("a51-lid-kbd-watch: adb_enabled=0 -> unbinding g1 UDC\n");
+                char *const unbind_cmd[] = {
+                    "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
+                    "/system/bin/setprop", "sys.usb.config", "none", NULL
+                };
+                run_android_async(unbind_cmd);
+                g_last_usb_bound = 0;
             }
         }
-    } else if (strcmp(cur_role, "device") == 0 || g_last_usb_mode != 0) {
+    } else if (strcmp(cur_role, "device") == 0 || g_last_usb_bound) {
         if (strcmp(cur_role, "device") == 0) {
             klog("a51-lid-kbd-watch: usb partner=%d vbus=%s drole=%s -> role=host\n",
                  partner, vbus, drole);
@@ -283,7 +292,7 @@ static void sync_usb_gadget(void) {
             run_android_async(unbind_cmd);
             (void)write_sysfs_str(role_node, "host\n");
         }
-        g_last_usb_mode = 0;
+        g_last_usb_bound = 0;
     }
 }
 
@@ -342,6 +351,17 @@ static int open_backlight_notify(void) {
     return fd;
 }
 
+static int open_settings_inotify(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -1;
+    if (inotify_add_watch(fd, "/proc/1/root/data/system/users/0",
+                          IN_MOVED_TO | IN_CLOSE_WRITE) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 int main(void) {
     char cmdline[1024] = "";
     if (read_sysfs_str("/proc/cmdline", cmdline, sizeof(cmdline)) == 0 &&
@@ -357,8 +377,9 @@ int main(void) {
 
     int bl_fd = open_backlight_notify();
     int nl_fd = open_uevent_socket();
-    klog("a51-lid-kbd-watch: event-driven mode (lid_fd=%d bl_fd=%d nl_fd=%d usb_otg=%d)\n",
-         lid_fd, bl_fd, nl_fd, g_usb_otg_enabled);
+    int in_fd = g_usb_otg_enabled ? open_settings_inotify() : -1;
+    klog("a51-lid-kbd-watch: event-driven mode (lid_fd=%d bl_fd=%d nl_fd=%d in_fd=%d usb_otg=%d)\n",
+         lid_fd, bl_fd, nl_fd, in_fd, g_usb_otg_enabled);
 
     int lid_closed = 0;
     if (lid_fd >= 0) {
@@ -379,9 +400,9 @@ int main(void) {
     }
 
     for (;;) {
-        struct pollfd pfds[3];
+        struct pollfd pfds[4];
         int nfds = 0;
-        int idx_lid = -1, idx_bl = -1, idx_nl = -1;
+        int idx_lid = -1, idx_bl = -1, idx_nl = -1, idx_in = -1;
 
         if (lid_fd >= 0) {
             idx_lid = nfds;
@@ -400,6 +421,13 @@ int main(void) {
         if (nl_fd >= 0) {
             idx_nl = nfds;
             pfds[nfds].fd = nl_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (in_fd >= 0) {
+            idx_in = nfds;
+            pfds[nfds].fd = in_fd;
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             nfds++;
@@ -460,6 +488,18 @@ int main(void) {
             }
         }
 
+        if (idx_in >= 0 && (pfds[idx_in].revents & POLLIN)) {
+            char ibuf[1024];
+            ssize_t n = read(in_fd, ibuf, sizeof(ibuf));
+            for (ssize_t off = 0; off + (ssize_t)sizeof(struct inotify_event) <= n; ) {
+                struct inotify_event *ie = (struct inotify_event *)(ibuf + off);
+                if (ie->len > 0 && strstr(ie->name, "settings_global") != NULL) {
+                    check_usb = 1;
+                }
+                off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ie->len;
+            }
+        }
+
         if (check_kbd) {
             int want_kbd = (is_screen_on() && !lid_closed) ? 1 : 0;
             if (want_kbd != last_want_kbd) {
@@ -472,6 +512,7 @@ int main(void) {
         }
     }
 
+    if (in_fd >= 0) close(in_fd);
     if (nl_fd >= 0) close(nl_fd);
     if (bl_fd >= 0) close(bl_fd);
     if (lid_fd >= 0) close(lid_fd);
