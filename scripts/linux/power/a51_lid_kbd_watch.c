@@ -222,6 +222,7 @@ static void handle_lid_change(int closed) {
 
 static int g_usb_otg_enabled = 1;
 static int g_last_usb_bound = 0; /* 1 when adb bound on a600000.usb */
+static int g_last_want_dev = -1; /* edge-trigger role switch; never spam on battery uevents */
 
 static void sync_usb_gadget(void) {
     if (!g_usb_otg_enabled) return;
@@ -230,20 +231,24 @@ static void sync_usb_gadget(void) {
     const char *g1_udc = "/proc/1/root/config/usb_gadget/g1/UDC";
 
     int partner = path_exists("/sys/class/typec/port0/port0-partner");
-    char vbus[16] = "0", drole[64] = "", cur_role[32] = "host";
+    char vbus[16] = "0", drole[64] = "", cur_role[32] = "";
     (void)read_sysfs_str("/sys/class/power_supply/qcom-battmgr-usb/online", vbus, sizeof(vbus));
     (void)read_sysfs_str("/sys/class/typec/port0/data_role", drole, sizeof(drole));
-    (void)read_sysfs_str(role_node, cur_role, sizeof(cur_role));
+    int has_role = (read_sysfs_str(role_node, cur_role, sizeof(cur_role)) == 0);
 
     int want_dev = ((partner || vbus[0] == '1') && strstr(drole, "[device]") != NULL) ? 1 : 0;
+    int role_changed = (want_dev != g_last_want_dev);
+    g_last_want_dev = want_dev;
 
     if (want_dev) {
-        if (strcmp(cur_role, "device") != 0) {
-            klog("a51-lid-kbd-watch: usb partner=%d vbus=%s drole=%s -> role=device\n",
-                 partner, vbus, drole);
-            (void)write_sysfs_str(role_node, "device\n");
-            for (int i = 0; i < 20 && !path_exists("/sys/class/udc/a600000.usb"); i++) {
-                usleep(100000);
+        if (role_changed && has_role && strcmp(cur_role, "device") != 0) {
+            int rc = write_sysfs_str(role_node, "device\n");
+            klog("a51-lid-kbd-watch: usb partner=%d vbus=%s drole=%s cur=%s -> role=device (rc=%d)\n",
+                 partner, vbus, drole, cur_role, rc);
+            if (rc == 0) {
+                for (int i = 0; i < 20 && !path_exists("/sys/class/udc/a600000.usb"); i++) {
+                    usleep(100000);
+                }
             }
         }
         if (path_exists("/sys/class/udc/a600000.usb") &&
@@ -281,16 +286,18 @@ static void sync_usb_gadget(void) {
                 g_last_usb_bound = 0;
             }
         }
-    } else if (strcmp(cur_role, "device") == 0 || g_last_usb_bound) {
-        if (strcmp(cur_role, "device") == 0) {
-            klog("a51-lid-kbd-watch: usb partner=%d vbus=%s drole=%s -> role=host\n",
-                 partner, vbus, drole);
+    } else if (role_changed || g_last_usb_bound) {
+        if (g_last_usb_bound) {
             char *const unbind_cmd[] = {
                 "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
                 "/system/bin/setprop", "sys.usb.config", "none", NULL
             };
             run_android_async(unbind_cmd);
-            (void)write_sysfs_str(role_node, "host\n");
+        }
+        if (has_role && strcmp(cur_role, "device") == 0) {
+            int rc = write_sysfs_str(role_node, "host\n");
+            klog("a51-lid-kbd-watch: usb partner=%d vbus=%s drole=%s -> role=host (rc=%d)\n",
+                 partner, vbus, drole, rc);
         }
         g_last_usb_bound = 0;
     }
@@ -480,9 +487,9 @@ int main(void) {
                     check_kbd = 1;
                 }
                 if (strstr(buf, "SUBSYSTEM=typec") != NULL ||
-                    strstr(buf, "SUBSYSTEM=power_supply") != NULL ||
                     strstr(buf, "SUBSYSTEM=udc") != NULL ||
-                    strstr(buf, "SUBSYSTEM=usb_role") != NULL) {
+                    (strstr(buf, "SUBSYSTEM=power_supply") != NULL &&
+                     strstr(buf, "qcom-battmgr-usb") != NULL)) {
                     check_usb = 1;
                 }
             }

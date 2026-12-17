@@ -9,9 +9,11 @@ WORK="${WORK:-$HOME/work/a51}"
 OUT="${OUT:-$WORK/out/power}"
 
 mkdir -p "$OUT"
-aarch64-linux-gnu-gcc -O2 -Wall -Wextra -static \
+CC="${CC:-$(command -v aarch64-linux-gnu-gcc || command -v gcc)}"
+STRIP="${STRIP:-$(command -v aarch64-linux-gnu-strip || command -v strip || command -v llvm-strip)}"
+"$CC" -O2 -Wall -Wextra -static \
   "$SCRIPT_DIR/power/a51_lid_kbd_watch.c" \
   -o "$OUT/a51-lid-kbd-watch"
-aarch64-linux-gnu-strip "$OUT/a51-lid-kbd-watch"
+"$STRIP" "$OUT/a51-lid-kbd-watch"
 file "$OUT/a51-lid-kbd-watch"
 ls -lh "$OUT/a51-lid-kbd-watch"
