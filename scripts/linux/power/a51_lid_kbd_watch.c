@@ -120,30 +120,26 @@ static void set_kbd_active(int active) {
     char usb_dir[320];
     if (find_kbd_usb_dir(usb_dir, sizeof(usb_dir)) != 0) return;
 
-    char p_auth[360], p_ctrl[360], p_delay[360], p_wake[360];
-    snprintf(p_auth, sizeof(p_auth), "%s/authorized", usb_dir);
+    char p_ctrl[360], p_delay[360], p_wake[360];
     snprintf(p_ctrl, sizeof(p_ctrl), "%s/power/control", usb_dir);
     snprintf(p_delay, sizeof(p_delay), "%s/power/autosuspend_delay_ms", usb_dir);
     snprintf(p_wake, sizeof(p_wake), "%s/power/wakeup", usb_dir);
 
-    char cur_auth[16] = {0};
-    (void)read_sysfs_str(p_auth, cur_auth, sizeof(cur_auth));
-    int is_auth = (cur_auth[0] == '1');
-
+    /* Use native Linux USB runtime PM autosuspend instead of authorized=0:
+     * usbhid sets needs_remote_wakeup=1 while opened by Android InputReader,
+     * so power/wakeup=enabled is required for the kernel to enter USB SUSPEND
+     * cleanly without unplugging/re-probing hid-multitouch (which caused
+     * touchpad drop-outs and spurious input-detach wakeups). */
     if (!active) {
-        (void)write_sysfs_str(p_wake, "disabled\n");
-        (void)write_sysfs_str(p_delay, "0\n");
-        (void)write_sysfs_str(p_ctrl, "auto\n");
-        if (is_auth) {
-            int rc = write_sysfs_str(p_auth, "0\n");
-            klog("a51-lid-kbd-watch: keyboard %s -> sleep (authorized=0, rc=%d)\n", usb_dir, rc);
-        }
+        (void)write_sysfs_str(p_wake, "enabled\n");
+        (void)write_sysfs_str(p_delay, "500\n");
+        int rc = write_sysfs_str(p_ctrl, "auto\n");
+        klog("a51-lid-kbd-watch: keyboard %s -> sleep (usb autosuspend, rc=%d)\n", usb_dir, rc);
     } else {
-        if (!is_auth) {
-            int rc = write_sysfs_str(p_auth, "1\n");
-            klog("a51-lid-kbd-watch: keyboard %s -> wake (authorized=1, rc=%d)\n", usb_dir, rc);
-        }
-        (void)write_sysfs_str(p_ctrl, "on\n");
+        (void)write_sysfs_str(p_delay, "2000\n");
+        int rc = write_sysfs_str(p_ctrl, "on\n");
+        (void)write_sysfs_str(p_wake, "disabled\n");
+        klog("a51-lid-kbd-watch: keyboard %s -> wake (power/control=on, rc=%d)\n", usb_dir, rc);
     }
 }
 
