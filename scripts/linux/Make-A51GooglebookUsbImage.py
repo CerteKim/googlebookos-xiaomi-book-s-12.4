@@ -354,6 +354,21 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
     sdedrm_so.write_bytes(so_bytes.replace(old_seq, new_seq, 1))
     print("Patched libsdedrm.so: DRMConnector::GetInfo primary check eDP(14) -> DSI(16)")
 
+    # 3b1. Patch libsdmcore.so Strategy::GetDpuOverlayIndices() so DPU hardware video
+    # underlay (kCompositionSDE) is only selected for bottom-most/fullscreen video (index == 0).
+    # In Android 17 desktop mode, windowed videos sit at index > 0 above wallpaper/other windows;
+    # forcing them to the bottom DPU underlay causes ClearClientTarget Z-order flicker.
+    sdmcore_so = root / "etc/sq2-qti-system/root/lib64/sq2-qti-display/libsdmcore.so"
+    assert sdmcore_so.is_file(), f"Missing {sdmcore_so}"
+    sdm_bytes = sdmcore_so.read_bytes()
+    # 6b568..6b57c: ldr w9,[sp,#0x3c]; ldr w10,[x8,#8]; add w8,w9,#1; str w8,[sp,#0x3c]; cmp w8,w10; b.hs 0x6ba48
+    # Patch b.hs 0x6ba48 (54002662) -> b 0x6ba48 (14000133) so only index==0 is considered.
+    old_sdm = bytes.fromhex("e93f40b90a0940b928050011e83f00b91f010a6b62260054")
+    new_sdm = bytes.fromhex("e93f40b90a0940b928050011e83f00b91f010a6b33010014")
+    assert sdm_bytes.count(old_sdm) == 1, f"Unexpected GetDpuOverlayIndices loop anchor count: {sdm_bytes.count(old_sdm)}"
+    sdmcore_so.write_bytes(sdm_bytes.replace(old_sdm, new_sdm, 1))
+    print("Patched libsdmcore.so: restrict DPU video underlay to bottom-most/fullscreen layer (index == 0)")
+
     # 3b2. Patch vendor.qti.hardware.display.allocator-service QuestAllocator::supports():
     # Allow RGBA_8888 + VIDEO_ENCODER (0x10000) combined with GPU_RENDER_TARGET|GPU_TEXTURE|CPU_READ (0x10303)
     # for Android VirtualDisplay screen recording (instead of rejecting anything other than 0x10033).
@@ -860,12 +875,23 @@ esac
                 if restart_anchor in vbt:
                     wait_c2 = (
                         "for n in $(seq 1 30); do\n"
-                        ' [ "$(timeout 3 nsenter -t 1 -m -r -- /system/bin/getprop init.svc.vendor-qti-media-c2-hal-1-0)" != running ] || break\n'
+                        ' [ "$(timeout 3 nsenter -t 1 -m -r -- /system/bin/getprop init.svc.vendor-qti-media-c2-hal-1-0)" = running ] || { sleep 1; continue; }\n'
+                        ' timeout 3 nsenter -t 1 -m -r -- /system/bin/service check android.hardware.media.c2.IComponentStore/default 2>/dev/null | grep -vq "not found" && break\n'
                         " sleep 1\n"
                         "done\n"
-                        "sleep 1\n"
+                        "timeout 5 nsenter -t 1 -m -r -- /system/bin/setprop ctl.stop media.codeclist.generator || true\n"
+                        "for n in $(seq 1 10); do\n"
+                        ' [ "$(timeout 3 nsenter -t 1 -m -r -- /system/bin/getprop init.svc.media.codeclist.generator)" != running ] && break\n'
+                        " sleep 1\n"
+                        "done\n"
                         + restart_anchor
                         + "\nsleep 3\n"
+                        + "if ! timeout 5 nsenter -t 1 -m -r -- /system/bin/dumpsys media.player 2>/dev/null | grep -q 'c2\\.sq2\\.avc\\.encoder'; then\n"
+                        + " timeout 5 nsenter -t 1 -m -r -- /system/bin/setprop ctl.stop media.codeclist.generator || true\n"
+                        + " sleep 1\n"
+                        + " " + restart_anchor + "\n"
+                        + " sleep 3\n"
+                        + "fi\n"
                         + "echo '=== DUMPSYS_MEDIA_CODECS ==='\n"
                         + "timeout 5 nsenter -t 1 -m -r -- /system/bin/dumpsys media.player 2>/dev/null | grep -iE 'c2\\.sq2|OMX\\.qcom' || true"
                     )
@@ -1107,7 +1133,6 @@ esac
         "nsenter -t 1 -m -r -- /system/bin/settings put global captive_portal_fallback_url http://connect.rom.miui.com/generate_204 >/dev/null 2>&1 || true; "
         "nsenter -t 1 -m -r -- /system/bin/settings put global captive_portal_use_https 1 >/dev/null 2>&1 || true; "
         "nsenter -t 1 -m -r -- /system/bin/settings put global disable_window_blurs 1 >/dev/null 2>&1 || true; "
-        "nsenter -t 1 -m -r -- /system/bin/service call SurfaceFlinger 1008 i32 1 >/dev/null 2>&1 || true; "
         "echo 50 > /sys/class/devfreq/2c00000.gpu/polling_interval 2>/dev/null || true; "
         "for _p in /sys/devices/system/cpu/cpufreq/policy*; do echo 2000 > \"$_p/schedutil/rate_limit_us\" 2>/dev/null || true; done; "
         "for _d in /sys/bus/platform/devices/*.usb /sys/bus/platform/devices/xhci-hcd.*.auto /sys/bus/platform/devices/88e*.phy; do "
