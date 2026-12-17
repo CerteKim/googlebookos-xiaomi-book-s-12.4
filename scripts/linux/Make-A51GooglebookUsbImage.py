@@ -711,13 +711,31 @@ esac
         )
         os.chmod(sb, 0o755)
         print("Patched bin/spx-sensors-boot for Book S SLPI + QCOM_FASTRPC + ALS bridge")
+    lid_overlay = WORK / "out/power/a51-lid-overlay.apk"
+    if lid_overlay.is_file():
+        lid_overlay_dst = root / "etc/spx-sensors/userspace/a51-lid-overlay.apk"
+        lid_overlay_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(lid_overlay, lid_overlay_dst)
+        print("Installed etc/spx-sensors/userspace/a51-lid-overlay.apk (config_lidControlsSleep=true)")
+
     ss = root / "bin/spx-sensors-stage"
     if ss.is_file():
         sst = ss.read_text().replace("microsoft,surface-pro-x", "xiaomi,book-12.4")
         sst = sst.replace('    ln -s /sys/devices/soc0 "$source/rpc-root/socinfo"\n', "")
+        ovl_anchor = 'chmod 644 "$vendor/overlay/spx-sensors-overlay.apk"'
+        if lid_overlay.is_file() and ovl_anchor in sst and "a51-lid-overlay.apk" not in sst:
+            sst = sst.replace(
+                ovl_anchor,
+                ovl_anchor
+                + '\nif [ -f "$source/userspace/a51-lid-overlay.apk" ]; then\n'
+                + '    cp "$source/userspace/a51-lid-overlay.apk" "$vendor/overlay/a51-lid-overlay.apk"\n'
+                + '    chmod 644 "$vendor/overlay/a51-lid-overlay.apk"\n'
+                + 'fi',
+                1,
+            )
         ss.write_text(sst)
         os.chmod(ss, 0o755)
-        print("Patched bin/spx-sensors-stage for Book S (with real socinfo dir)")
+        print("Patched bin/spx-sensors-stage for Book S (with real socinfo dir + a51-lid-overlay.apk)")
 
     # 3g. Adapt bin/video-decoder-lab-start for Book S EL2 + native venus-sq2 DT node
     vds = root / "bin/video-decoder-lab-start"

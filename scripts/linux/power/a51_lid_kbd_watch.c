@@ -210,14 +210,11 @@ static int run_android_capture(char *const argv[], char *out, size_t out_sz) {
 }
 
 static void handle_lid_change(int closed) {
+    /* AOSP PhoneWindowManager natively handles SW_LID sleep/wake via
+     * /vendor/overlay/a51-lid-overlay.apk (config_lidControlsSleep=true). */
     int screen_on = is_screen_on();
-    klog("a51-lid-kbd-watch: SW_LID=%d (screen_on=%d) -> cmd input keyevent %s\n",
-         closed, screen_on, closed ? "SLEEP(223)" : "WAKEUP(224)");
-    char *const argv[] = {
-        "/bin/busybox", "nsenter", "-t", "1", "-m", "-r", "--",
-        "/system/bin/cmd", "input", "keyevent", closed ? "223" : "224", NULL
-    };
-    run_android_async(argv);
+    klog("a51-lid-kbd-watch: SW_LID=%d (screen_on=%d, native AOSP lid policy)\n",
+         closed, screen_on);
 }
 
 static int g_usb_otg_enabled = 1;
