@@ -454,7 +454,8 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
             density_line,
             density_line
             + "\n        printf '\\n# Book S 12.4 panel is physically 1600x2560 portrait; default to landscape.\\nro.surface_flinger.primary_display_orientation=ORIENTATION_90\\n' >> \"$target\""
-            + "\n        printf '\\n# Book S 12.4 primary USB-C controller (usb_prim @ 0xa600000) for wired ADB/MTP.\\nsys.usb.controller=a600000.usb\\nsys.usb.configfs=1\\n' >> \"$target\"",
+            + "\n        printf '\\n# Book S 12.4 primary USB-C controller (usb_prim @ 0xa600000) for wired ADB/MTP.\\nsys.usb.controller=a600000.usb\\nsys.usb.configfs=1\\n' >> \"$target\""
+            + "\n        printf '\\n# Pure-RAM 100%% zstd ZRAM managed at boot; disable mmd disk writeback (loop50).\\nmmd.zram.enabled=false\\nmmd.zram.writeback.enabled=false\\n' >> \"$target\"",
         )
         dev_info.write_text(di)
         os.chmod(dev_info, 0o755)
@@ -927,6 +928,18 @@ esac
     init_s = init_s.replace(
         handoff_line,
         "mkdir -p /media/esp/a51-logs 2>/dev/null || true\n"
+        "if [ -b /dev/block/zram0 ] || [ -b /dev/zram0 ]; then\n"
+        "  ZDEV=/dev/zram0; [ -b /dev/block/zram0 ] && ZDEV=/dev/block/zram0\n"
+        "  if ! grep -q zram0 /proc/swaps 2>/dev/null; then\n"
+        "    echo 1 > /sys/block/zram0/reset 2>/dev/null || true\n"
+        "    echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true\n"
+        "    MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)\n"
+        "    if [ \"${MEM_KB:-0}\" -gt 0 ] 2>/dev/null; then\n"
+        "      echo $((MEM_KB * 1024)) > /sys/block/zram0/disksize 2>/dev/null || true\n"
+        "      mkswap \"$ZDEV\" >/dev/null 2>&1 && swapon -p 100 \"$ZDEV\" 2>/dev/null || true\n"
+        "    fi\n"
+        "  fi\n"
+        "fi\n"
         "cp -a /logs/. /media/esp/a51-logs/ 2>/dev/null || true\n"
         "dmesg > /media/esp/a51-logs/dmesg-pre-android.txt 2>&1 || true\n"
         "sync\n"

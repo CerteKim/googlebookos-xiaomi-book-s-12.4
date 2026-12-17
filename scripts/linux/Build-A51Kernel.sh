@@ -206,7 +206,7 @@ $SC --file .config --enable UCSI_PMIC_GLINK
 $SC --file .config --enable TYPEC_MUX_GPIO_SBU
 $SC --file .config --enable RTC_DRV_PM8XXX
 $SC --file .config --enable QCOM_FASTRPC
-# --- storage: internal NVMe + eMMC/SD ---
+# --- storage: internal NVMe + eMMC/SD + pure-RAM zstd ZRAM (no disk writeback) ---
 $SC --file .config --enable NVME_CORE
 $SC --file .config --enable BLK_DEV_NVME
 $SC --file .config --enable MMC
@@ -215,6 +215,13 @@ $SC --file .config --enable MMC_SDHCI
 $SC --file .config --enable MMC_SDHCI_PLTFM
 $SC --file .config --enable MMC_CQHCI
 $SC --file .config --enable MMC_SDHCI_MSM
+$SC --file .config --enable ZRAM
+$SC --file .config --enable ZRAM_BACKEND_ZSTD
+$SC --file .config --enable ZRAM_DEF_COMP_ZSTD
+$SC --file .config --disable ZRAM_DEF_COMP_LZ4
+$SC --file .config --disable ZRAM_DEF_COMP_LZO
+$SC --file .config --set-str ZRAM_DEF_COMP "zstd"
+$SC --file .config --disable ZRAM_WRITEBACK
 # --- USB: keyboard, storage, adb transport later ---
 $SC --file .config --enable USB_SUPPORT
 $SC --file .config --enable USB
