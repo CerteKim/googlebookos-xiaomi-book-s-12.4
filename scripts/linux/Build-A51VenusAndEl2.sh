@@ -58,8 +58,57 @@ assert old_unmap in fws, "sq2_fw_unmap_gap anchor not found in sq2-venus-fw.c"
 fws = fws.replace(old_unmap, new_unmap, 1)
 fwc.write_text(fws)
 print("  patched sq2-venus-fw.c for Book S EL2 0x8c400000 no-map region")
+
+# Venus 5.4 (HFI 4xx) returns -ENOTSUPP for HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE in
+# mainline hfi_cmds.c, causing the encoder firmware to fall back to QP 1..51 (heavy
+# macroblocking). Translate SESSION_QP_RANGE to SESSION_QP_RANGE_V2 (0x2005009).
+hfic = v / "hfi_cmds.c"
+hfis = hfic.read_text()
+old_qp = (
+    "\tcase HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE:\n"
+    "\tcase HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE:\n"
+)
+new_qp = (
+    "\tcase HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE: {\n"
+    "\t\tstruct hfi_quantization_range *in = pdata;\n"
+    "\t\tstruct {\n"
+    "\t\t\tstruct {\n"
+    "\t\t\t\tu32 qp_packed;\n"
+    "\t\t\t\tu32 layer_id;\n"
+    "\t\t\t\tu32 enable;\n"
+    "\t\t\t\tu32 reserved[3];\n"
+    "\t\t\t} min_qp, max_qp;\n"
+    "\t\t\tu32 reserved[4];\n"
+    "\t\t} *range = prop_data;\n"
+    "\t\tu32 min_qp = in->min_qp;\n"
+    "\t\tu32 max_qp = in->max_qp;\n"
+    "\n"
+    "\t\tif (min_qp > 0xff || max_qp > 0xff)\n"
+    "\t\t\treturn -ERANGE;\n"
+    "\n"
+    "\t\tpkt->data[0] = 0x2005009; /* HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE_V2 */\n"
+    "\t\tmemset(range, 0, sizeof(*range));\n"
+    "\t\trange->min_qp.layer_id = 0xff;\n"
+    "\t\trange->max_qp.layer_id = 0xff;\n"
+    "\t\trange->min_qp.qp_packed = (min_qp & 0xff) | ((min_qp & 0xff) << 8) |\n"
+    "\t\t\t\t\t  ((min_qp & 0xff) << 16);\n"
+    "\t\trange->max_qp.qp_packed = (max_qp & 0xff) | ((max_qp & 0xff) << 8) |\n"
+    "\t\t\t\t\t  ((max_qp & 0xff) << 16);\n"
+    "\t\trange->min_qp.enable = 7;\n"
+    "\t\trange->max_qp.enable = 7;\n"
+    "\t\tpkt->shdr.hdr.size += sizeof(u32) + sizeof(*range);\n"
+    "\t\tbreak;\n"
+    "\t}\n"
+    "\tcase HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE:\n"
+)
+assert old_qp in hfis, "HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE anchor not found in hfi_cmds.c"
+hfic.write_text(hfis.replace(old_qp, new_qp, 1))
+print("  patched hfi_cmds.c for HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE_V2 (0x2005009)")
 PY
 python3 "$REPO/references/googlebookos_surface_pro_x/scripts/full_image_video.py" --ensure-venus-hooks "$VDIR/external/venus"
+if [ -f "$REPO/references/googlebookos_surface_pro_x/scripts/patch-sq2-venus-enc.py" ]; then
+  python3 "$REPO/references/googlebookos_surface_pro_x/scripts/patch-sq2-venus-enc.py" "$VDIR/external/venus/venc.c"
+fi
 make -C "$KDIR" ARCH=arm64 LLVM=1 CONFIG_VIDEO_QCOM_VENUS=m M="$VDIR/external/venus" -j"$(nproc)" modules
 python3 - "$VDIR/external/venus/venus-core.ko" <<'PY'
 import sys
@@ -163,6 +212,10 @@ cat > "$KDTS/sc8180x-xiaomi-book-12.4-el2.dts" <<'DTS'
 
 		video-decoder {
 			compatible = "venus-decoder";
+		};
+
+		video-encoder {
+			compatible = "venus-encoder";
 		};
 
 		video-firmware {

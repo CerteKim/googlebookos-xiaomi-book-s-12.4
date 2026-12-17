@@ -716,9 +716,164 @@ esac
             '    modprobe sq2_fw_overlay allow=1\n'
             'fi',
         )
+        vt = vt.replace(
+            'modprobe venus-dec\n',
+            'modprobe venus-dec\nmodprobe venus-enc || true\n',
+        )
         vds.write_text(vt)
         os.chmod(vds, 0o755)
+        subprocess.run(["sh", "-n", str(vds)], check=True)
         print(f"Patched bin/video-decoder-lab-start for Book S EL2 ({krel})")
+
+    # 3g1. Stage Codec2 AIDL hardware video encoder (sq2-c2-enc-service) if built
+    c2_enc_bin = WORK / "out/venus/sq2-c2-enc-service"
+    if c2_enc_bin.is_file():
+        import xml.etree.ElementTree as _ET
+
+        def _rewrite_sha256sums(sums_path: Path, updates: dict[str, bytes]) -> None:
+            if not sums_path.is_file():
+                return
+            lines = []
+            seen = set()
+            for line in sums_path.read_text().splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[1] in updates:
+                    lines.append(f"{hashlib.sha256(updates[parts[1]]).hexdigest()}  {parts[1]}")
+                    seen.add(parts[1])
+                elif line.strip():
+                    lines.append(line)
+            for name in sorted(updates):
+                if name not in seen:
+                    lines.append(f"{hashlib.sha256(updates[name]).hexdigest()}  {name}")
+            sums_path.write_text("\n".join(lines) + "\n")
+
+        venus_enc_ko = WORK / "out/venus/venus-enc.ko"
+        vid_nat_dir = root / "etc/sq2-video-native"
+        if venus_enc_ko.is_file() and vid_nat_dir.is_dir():
+            shutil.copy2(venus_enc_ko, vid_nat_dir / "venus-enc.ko")
+            _rewrite_sha256sums(vid_nat_dir / "SHA256SUMS", {"venus-enc.ko": venus_enc_ko.read_bytes()})
+
+        c2_enc_dir = root / "etc/sq2-c2-enc"
+        c2_enc_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(c2_enc_bin, c2_enc_dir / "sq2-c2-enc-service")
+        os.chmod(c2_enc_dir / "sq2-c2-enc-service", 0o755)
+        default_c2_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            "<MediaCodecs>\n"
+            "    <Encoders>\n"
+            '        <MediaCodec name="c2.sq2.avc.encoder" type="video/avc" rank="100">\n'
+            '            <Limit name="size" min="96x96" max="4096x4096" />\n'
+            '            <Limit name="alignment" value="2x2" />\n'
+            '            <Limit name="block-size" value="16x16" />\n'
+            '            <Limit name="frame-rate" range="1-120" />\n'
+            '            <Limit name="bitrate" range="32000-160000000" />\n'
+            '            <Limit name="concurrent-instances" max="16" />\n'
+            '            <Feature name="bitrate-modes" value="CBR" />\n'
+            "        </MediaCodec>\n"
+            '        <MediaCodec name="c2.sq2.hevc.encoder" type="video/hevc" rank="100">\n'
+            '            <Limit name="size" min="96x96" max="4096x4096" />\n'
+            '            <Limit name="alignment" value="2x2" />\n'
+            '            <Limit name="block-size" value="16x16" />\n'
+            '            <Limit name="frame-rate" range="1-120" />\n'
+            '            <Limit name="bitrate" range="32000-160000000" />\n'
+            '            <Limit name="concurrent-instances" max="16" />\n'
+            '            <Feature name="bitrate-modes" value="CBR" />\n'
+            "        </MediaCodec>\n"
+            '        <MediaCodec name="c2.sq2.vp8.encoder" type="video/x-vnd.on2.vp8" rank="100">\n'
+            '            <Limit name="size" min="96x96" max="4096x4096" />\n'
+            '            <Limit name="alignment" value="2x2" />\n'
+            '            <Limit name="block-size" value="16x16" />\n'
+            '            <Limit name="frame-rate" range="1-120" />\n'
+            '            <Limit name="bitrate" range="32000-100000000" />\n'
+            '            <Limit name="concurrent-instances" max="16" />\n'
+            '            <Feature name="bitrate-modes" value="CBR" />\n'
+            "        </MediaCodec>\n"
+            "    </Encoders>\n"
+            "</MediaCodecs>\n"
+        )
+        (c2_enc_dir / "media_codecs_sq2_c2_enc.xml").write_text(default_c2_xml)
+        os.chmod(c2_enc_dir / "media_codecs_sq2_c2_enc.xml", 0o644)
+
+        hamoa_xml = root / "etc/sq2-hidl/media_codecs_hamoa.xml"
+        if hamoa_xml.is_file():
+            xml_root = _ET.fromstring(hamoa_xml.read_bytes())
+            if not any(n.get("href") == "media_codecs_sq2_c2_enc.xml" for n in xml_root.findall("./Include")):
+                _ET.SubElement(xml_root, "Include", href="media_codecs_sq2_c2_enc.xml")
+            hamoa_bytes = _ET.tostring(xml_root, encoding="utf-8", xml_declaration=True)
+            hamoa_xml.write_bytes(hamoa_bytes)
+            _rewrite_sha256sums(root / "etc/sq2-hidl/SHA256SUMS", {"media_codecs_hamoa.xml": hamoa_bytes})
+
+        # Android's Codec2InfoBuilder filters out non-AVC vendor C2 codecs (HEVC/VP8)
+        # when debug.stagefright.ccodec=1; set =4 so all c2.sq2.* encoders are exposed.
+        gb_prop = root / "etc/googlebook-security/build.prop"
+        if gb_prop.is_file():
+            ptxt = gb_prop.read_text()
+            if "debug.stagefright.ccodec=1" in ptxt:
+                gb_prop.write_text(ptxt.replace("debug.stagefright.ccodec=1", "debug.stagefright.ccodec=4"))
+                print("Patched etc/googlebook-security/build.prop: debug.stagefright.ccodec=1 -> 4 (enable HEVC/VP8 C2 encoders)")
+
+        hidl_stage = root / "bin/quest2-hidl-stage"
+        if hidl_stage.is_file():
+            hst = hidl_stage.read_text()
+            if "/etc/sq2-c2-enc/sq2-c2-enc-service" not in hst:
+                c2_anchor = "echo QUEST2_HIDL_STAGED"
+                assert hst.count(c2_anchor) == 1, "Unexpected quest2-hidl-stage anchor"
+                c2_stage_block = (
+                    "cp /etc/sq2-c2-enc/sq2-c2-enc-service /newroot/vendor/bin/hw/vendor.qti.media.c2@1.0-service\n"
+                    "chmod 755 /newroot/vendor/bin/hw/vendor.qti.media.c2@1.0-service\n"
+                    "cp /etc/sq2-c2-enc/media_codecs_sq2_c2_enc.xml /newroot/vendor/etc/media_codecs_sq2_c2_enc.xml\n"
+                    "cat > /newroot/vendor/etc/init/sq2-c2-enc-labels.rc <<'RC'\n"
+                    "on post-fs\n"
+                    "    restorecon /vendor/bin/hw/vendor.qti.media.c2@1.0-service\n"
+                    "    restorecon /vendor/bin/hw/vendor.qti.hardware.display.allocator-service\n"
+                    "    restorecon /vendor/etc/media_codecs_sq2_c2_enc.xml\n"
+                    "RC\n"
+                    "echo QUEST2_HIDL_STAGED"
+                )
+                hst = hst.replace(c2_anchor, c2_stage_block, 1)
+                hidl_stage.write_text(hst)
+                os.chmod(hidl_stage, 0o755)
+                subprocess.run(["sh", "-n", str(hidl_stage)], check=True)
+
+        vrfb = root / "bin/video-runtime-framework-boot"
+        if vrfb.is_file():
+            vbt = vrfb.read_text()
+            if "media_codecs_sq2_c2_enc.xml.next" not in vbt:
+                omx_anchor = "setprop ctl.start sq2-omx\nANDROID"
+                assert vbt.count(omx_anchor) == 1, "Unexpected video-runtime-framework-boot anchor"
+                enc_cmds = (
+                    "/vendor/bin/hw/vendor.qti.media.c2@1.0-service --print-capabilities-xml > /vendor/etc/media_codecs_sq2_c2_enc.xml.next\n"
+                    "mv /vendor/etc/media_codecs_sq2_c2_enc.xml.next /vendor/etc/media_codecs_sq2_c2_enc.xml\n"
+                    "restorecon /vendor/etc/media_codecs_sq2_c2_enc.xml || true\n"
+                    "echo '=== SQ2_C2_ENC_XML ==='\n"
+                    "cat /vendor/etc/media_codecs_sq2_c2_enc.xml || true\n"
+                    "setprop ctl.stop vendor-qti-media-c2-hal-1-0\n"
+                    "for _i in 1 2 3 4 5 6 7 8 9 10; do\n"
+                    '  [ "$(getprop init.svc.vendor-qti-media-c2-hal-1-0)" = stopped ] && break\n'
+                    "  sleep 1\n"
+                    "done\n"
+                    "setprop ctl.start vendor-qti-media-c2-hal-1-0\n"
+                    "setprop ctl.start sq2-omx\nANDROID"
+                )
+                vbt = vbt.replace(omx_anchor, enc_cmds, 1)
+                restart_anchor = "timeout 5 nsenter -t 1 -m -r -- /system/bin/setprop ctl.restart media"
+                if restart_anchor in vbt:
+                    wait_c2 = (
+                        "for n in $(seq 1 30); do\n"
+                        ' [ "$(timeout 3 nsenter -t 1 -m -r -- /system/bin/getprop init.svc.vendor-qti-media-c2-hal-1-0)" != running ] || break\n'
+                        " sleep 1\n"
+                        "done\n"
+                        "sleep 1\n"
+                        + restart_anchor
+                        + "\nsleep 3\n"
+                        + "echo '=== DUMPSYS_MEDIA_CODECS ==='\n"
+                        + "timeout 5 nsenter -t 1 -m -r -- /system/bin/dumpsys media.player 2>/dev/null | grep -iE 'c2\\.sq2|OMX\\.qcom' || true"
+                    )
+                    vbt = vbt.replace(restart_anchor, wait_c2, 1)
+                vrfb.write_text(vbt)
+                os.chmod(vrfb, 0o755)
+                subprocess.run(["sh", "-n", str(vrfb)], check=True)
+        print("Installed Codec2 AIDL hardware video encoder (sq2-c2-enc-service) + XML + boot hooks")
 
     # 3h. Adapt bin/el2-rmtfs-start so Book S modem firmware name (qcmpss8180_nm.mbn) is accepted
     ers = root / "bin/el2-rmtfs-start"
@@ -952,6 +1107,7 @@ esac
         "nsenter -t 1 -m -r -- /system/bin/settings put global captive_portal_fallback_url http://connect.rom.miui.com/generate_204 >/dev/null 2>&1 || true; "
         "nsenter -t 1 -m -r -- /system/bin/settings put global captive_portal_use_https 1 >/dev/null 2>&1 || true; "
         "nsenter -t 1 -m -r -- /system/bin/settings put global disable_window_blurs 1 >/dev/null 2>&1 || true; "
+        "nsenter -t 1 -m -r -- /system/bin/service call SurfaceFlinger 1008 i32 1 >/dev/null 2>&1 || true; "
         "echo 50 > /sys/class/devfreq/2c00000.gpu/polling_interval 2>/dev/null || true; "
         "for _p in /sys/devices/system/cpu/cpufreq/policy*; do echo 2000 > \"$_p/schedutil/rate_limit_us\" 2>/dev/null || true; done; "
         "for _d in /sys/bus/platform/devices/*.usb /sys/bus/platform/devices/xhci-hcd.*.auto /sys/bus/platform/devices/88e*.phy; do "

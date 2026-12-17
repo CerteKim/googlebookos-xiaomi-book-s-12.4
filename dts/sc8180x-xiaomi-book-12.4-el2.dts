@@ -84,6 +84,10 @@
 			compatible = "venus-decoder";
 		};
 
+		video-encoder {
+			compatible = "venus-encoder";
+		};
+
 		video-firmware {
 			iommus = <&apps_smmu 0x2342 0>;
 		};
