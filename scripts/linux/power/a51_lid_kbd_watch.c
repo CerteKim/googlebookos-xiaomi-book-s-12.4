@@ -116,31 +116,48 @@ static int find_kbd_usb_dir(char *out, size_t out_sz) {
     return -1;
 }
 
-static void set_kbd_active(int active) {
+static char g_kbd_port_disable[360] = "";
+
+static int resolve_kbd_port_disable(char *out, size_t out_sz) {
     char usb_dir[320];
-    if (find_kbd_usb_dir(usb_dir, sizeof(usb_dir)) != 0) return;
-
-    char p_ctrl[360], p_delay[360], p_wake[360];
-    snprintf(p_ctrl, sizeof(p_ctrl), "%s/power/control", usb_dir);
-    snprintf(p_delay, sizeof(p_delay), "%s/power/autosuspend_delay_ms", usb_dir);
-    snprintf(p_wake, sizeof(p_wake), "%s/power/wakeup", usb_dir);
-
-    /* Use native Linux USB runtime PM autosuspend instead of authorized=0:
-     * usbhid sets needs_remote_wakeup=1 while opened by Android InputReader,
-     * so power/wakeup=enabled is required for the kernel to enter USB SUSPEND
-     * cleanly without unplugging/re-probing hid-multitouch (which caused
-     * touchpad drop-outs and spurious input-detach wakeups). */
-    if (!active) {
-        (void)write_sysfs_str(p_wake, "enabled\n");
-        (void)write_sysfs_str(p_delay, "500\n");
-        int rc = write_sysfs_str(p_ctrl, "auto\n");
-        klog("a51-lid-kbd-watch: keyboard %s -> sleep (usb autosuspend, rc=%d)\n", usb_dir, rc);
-    } else {
-        (void)write_sysfs_str(p_delay, "2000\n");
-        int rc = write_sysfs_str(p_ctrl, "on\n");
-        (void)write_sysfs_str(p_wake, "disabled\n");
-        klog("a51-lid-kbd-watch: keyboard %s -> wake (power/control=on, rc=%d)\n", usb_dir, rc);
+    if (find_kbd_usb_dir(usb_dir, sizeof(usb_dir)) == 0) {
+        const char *base = strrchr(usb_dir, '/');
+        int bus = 0, port = 0;
+        if (base && sscanf(base + 1, "%d-%d", &bus, &port) == 2 && bus > 0 && port > 0) {
+            char cand[360];
+            snprintf(cand, sizeof(cand),
+                     "/sys/bus/usb/devices/usb%d/%d-0:1.0/usb%d-port%d/disable",
+                     bus, bus, bus, port);
+            if (path_exists(cand)) {
+                snprintf(g_kbd_port_disable, sizeof(g_kbd_port_disable), "%s", cand);
+            }
+        }
     }
+    if (g_kbd_port_disable[0] == '\0' &&
+        path_exists("/sys/bus/usb/devices/usb1/1-0:1.0/usb1-port2/disable")) {
+        snprintf(g_kbd_port_disable, sizeof(g_kbd_port_disable),
+                 "/sys/bus/usb/devices/usb1/1-0:1.0/usb1-port2/disable");
+    }
+    if (g_kbd_port_disable[0] == '\0') return -1;
+    snprintf(out, out_sz, "%s", g_kbd_port_disable);
+    return 0;
+}
+
+static void set_kbd_active(int active) {
+    char port_disable[360];
+    if (resolve_kbd_port_disable(port_disable, sizeof(port_disable)) != 0) return;
+
+    /* Hardware-disable the USB root-hub port (equivalent to replugging the cover):
+     * SINO WEALTH 2717:5032 firmware gets stuck flooding -EOVERFLOW (-75) after
+     * USB runtime suspend without a port reset, while USB_QUIRK_RESET_RESUME
+     * inhibits runtime autosuspend whenever usbhid holds needs_remote_wakeup=1. */
+    char cur[16] = "";
+    int want = active ? 0 : 1;
+    if (read_sysfs_str(port_disable, cur, sizeof(cur)) == 0 && atoi(cur) == want) return;
+
+    int rc = write_sysfs_str(port_disable, want ? "1\n" : "0\n");
+    klog("a51-lid-kbd-watch: keyboard port %s -> %s (disable=%d, rc=%d)\n",
+         port_disable, active ? "wake" : "sleep", want, rc);
 }
 
 static void run_android_async(char *const argv[]) {
