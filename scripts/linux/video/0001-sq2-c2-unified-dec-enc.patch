@@ -15,6 +15,15 @@
    v4l2_format f{};f.type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;int r=call(VIDIOC_G_FMT,&f);if(r)return r;
    auto& p=f.fmt.pix_mp;
    if(p.pixelformat!=outputFormat_){p.pixelformat=outputFormat_;if((r=call(VIDIOC_S_FMT,&f)))return r;}
+@@ -60,7 +66,7 @@
+   if(minimumBytes>p.plane_fmt[0].sizeimage)return -EINVAL;
+   v4l2_control ctrl{};ctrl.id=V4L2_CID_MIN_BUFFERS_FOR_CAPTURE;if((r=call(VIDIOC_G_CTRL,&ctrl)))return r;
+   if(ctrl.value<1||ctrl.value>28)return -EINVAL;
+-  v4l2_requestbuffers req{};req.type=f.type;req.memory=V4L2_MEMORY_DMABUF;req.count=ctrl.value+4;if((r=call(VIDIOC_REQBUFS,&req)))return r;
++  v4l2_requestbuffers req{};req.type=f.type;req.memory=V4L2_MEMORY_DMABUF;req.count=ctrl.value+2;if((r=call(VIDIOC_REQBUFS,&req)))return r;
+   // Keep a bounded native pool; P010 doubles the per-sample storage.
+   // 13 aligned 4K P010 frames require about 311 MiB.
+   if(!req.count||req.count>32||uint64_t(req.count)*p.plane_fmt[0].sizeimage>sq2CapturePoolLimit(outputFormat_))return -EOVERFLOW;
 @@ -109,7 +115,7 @@
     int r=queueCapture(i,!reuseCapture_);if(r&&r!=-EAGAIN)return fail(r);
    }
@@ -79,7 +88,7 @@
    };
    if(current_&&(*current_)->input.ordinal.frameIndex.peeku()==token)fill(*current_);else finish(token,fill);
    pending_.erase(token);
-@@ -129,11 +136,18 @@
+@@ -129,16 +136,40 @@
    uint64_t rowBytes=uint64_t(g.width)*sampleBytes;
    uint64_t uv=uint64_t(g.stride)*g.scanlines;
    if(g.format!=outputFormat_||frame.offset||!g.width||!g.height||(g.width&1)||(g.height&1)||rowBytes>g.stride||uv+uint64_t(g.stride)*(g.height/2)>capacity||uv+uint64_t(g.stride)*(g.height/2-1)+rowBytes>frame.bytes){complete(frame.token,{},C2_CORRUPTED);return;}
@@ -99,7 +108,39 @@
     return;
    }
    std::shared_ptr<C2GraphicBlock> output;
-@@ -191,10 +205,33 @@
+   auto begin=Clock::now();
+-  if(!pool_||pool_->fetchGraphicBlock(g.width,g.height,ten?0x36:0x23,C2MemoryUsage{C2MemoryUsage::CPU_READ|C2MemoryUsage::CPU_WRITE},&output)!=C2_OK){complete(frame.token,{},C2_NO_MEMORY);return;}
++  uint32_t outFmt=ten?0x36u:0x7fa30c04u;
++  C2MemoryUsage usage{C2MemoryUsage::CPU_READ|C2MemoryUsage::CPU_WRITE};
++  c2_status_t fetchRc=C2_BAD_STATE;
++  if(pool_){
++   for(int attempt=0;attempt<100;++attempt){
++    fetchRc=pool_->fetchGraphicBlock(g.width,g.height,outFmt,usage,&output);
++    if(fetchRc!=C2_BLOCKING)break;
++    usleep(2000);
++   }
++   if(!ten&&fetchRc!=C2_OK&&fetchRc!=C2_BLOCKING){
++    outFmt=0x23u;
++    fetchRc=pool_->fetchGraphicBlock(g.width,g.height,outFmt,usage,&output);
++   }
++  }
++  if(fetchRc!=C2_OK){
++   __android_log_print(ANDROID_LOG_ERROR,"SQ2C2Lifecycle","FETCH_FAILED status=%d fmt=0x%x %ux%u",int(fetchRc),outFmt,g.width,g.height);
++   complete(frame.token,{},C2_NO_MEMORY);return;
++  }
+   auto fetched=Clock::now(),mapped=fetched,copied=fetched;
+   auto handle=android::UnwrapNativeCodec2GrallocHandle(output->handle());
+   if(handle){struct stat st{};if(handle->numFds>0&&fstat(handle->data[0],&st)==0){
+@@ -148,7 +179,7 @@
+   }free(handle);}
+   bool good=true;
+   {
+-   auto view=output->map().get();if(view.error()!=C2_OK){complete(frame.token,{},C2_CORRUPTED);return;}auto layout=view.layout();auto p=view.data();
++   auto view=output->map().get();if(view.error()!=C2_OK){__android_log_print(ANDROID_LOG_ERROR,"SQ2C2Lifecycle","MAP_FAILED status=%d fmt=0x%x %ux%u",int(view.error()),outFmt,g.width,g.height);complete(frame.token,{},C2_CORRUPTED);return;}auto layout=view.layout();auto p=view.data();
+    mapped=Clock::now();
+    if(!timedFrames_)__android_log_print(ANDROID_LOG_INFO,"SQ2C2Lifecycle","UV_LAYOUT delta=%lld roots=%u,%u offsets=%u,%u",(long long)(intptr_t(p[2])-intptr_t(p[1])),layout.planes[1].rootIx,layout.planes[2].rootIx,layout.planes[1].offset,layout.planes[2].offset);
+    if(!timedFrames_)__android_log_print(ANDROID_LOG_INFO,"SQ2C2Lifecycle","LAYOUT rows=%d,%d,%d cols=%d,%d,%d",layout.planes[0].rowInc,layout.planes[1].rowInc,layout.planes[2].rowInc,layout.planes[0].colInc,layout.planes[1].colInc,layout.planes[2].colInc);
+@@ -191,10 +222,33 @@
    auto unmapped=Clock::now();
    if(!good){complete(frame.token,{},C2_CORRUPTED);return;}
    ++timedFrames_;fetchUs_+=micros(begin,fetched);mapUs_+=micros(fetched,mapped);copyUs_+=micros(mapped,copied);unmapUs_+=micros(copied,unmapped);
@@ -134,7 +175,7 @@
   explicit Sq2C2V4L2Component(const std::shared_ptr<C2ComponentInterface>& i,Sq2Codec codec=Sq2Codec::Avc):SimpleC2Component(i),codec_(sq2CodecInfo(codec).fourcc){}
   c2_status_t onInit()override{return C2_OK;}
   c2_status_t onStop()override{
-@@ -207,7 +244,7 @@
+@@ -207,7 +261,7 @@
    timedFrames_=fetchUs_=mapUs_=copyUs_=unmapUs_=syncUs_=yUs_=uvUs_=0;
    int r=session_.close();fprintf(stderr,"SQ2_C2_SESSION_CLOSED result=%d\n",r);
    __android_log_print(ANDROID_LOG_INFO,"SQ2C2Lifecycle","SESSION_CLOSED result=%d",r);
@@ -143,7 +184,7 @@
    if(!imports_.empty())__android_log_print(ANDROID_LOG_INFO,"SQ2C2Lifecycle","IMPORT_RELEASE count=%zu bytes=%zu",imports_.size(),importBytes_);
    imports_.clear();importBytes_=0;
    fprintf(stderr,"SQ2_C2_STOP_END result=%d\n",r);return r?C2_CORRUPTED:C2_OK;
-@@ -258,7 +295,12 @@
+@@ -258,7 +312,12 @@
     const char* direct=getenv("SQ2_P010_DIRECT");
     directP010_=outputFormat_==V4L2_PIX_FMT_P010&&direct&&!strcmp(direct,"1");
     pool_=pool;
