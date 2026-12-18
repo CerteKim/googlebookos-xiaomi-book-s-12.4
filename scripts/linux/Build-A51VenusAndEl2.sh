@@ -109,6 +109,23 @@ python3 "$REPO/references/googlebookos_surface_pro_x/scripts/full_image_video.py
 if [ -f "$REPO/references/googlebookos_surface_pro_x/scripts/patch-sq2-venus-enc.py" ]; then
   python3 "$REPO/references/googlebookos_surface_pro_x/scripts/patch-sq2-venus-enc.py" "$VDIR/external/venus/venc.c"
 fi
+# Raise video-mem interconnect vote from the bring-up stub (avg=0, peak=304 MB/s)
+# to mainline sdm845_bw_table_dec 4K60 (avg=3929 MB/s, peak=5551 MB/s) while Venus
+# is powered on (zeroed again on power_off/system_quiet). Without this, Venus
+# starves the shared mmss_noc -> mc_virt bus and causes DPU video-mode DSC underrun
+# flicker strips along the right edge (native portrait bottom) of the Book S panel.
+python3 - "$VDIR/external/venus/sq2-venus-power.c" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+old = 'p->icc[1]=(struct icc_bulk_data){.name="video-mem",.peak_bw=304000};'
+new = 'p->icc[1]=(struct icc_bulk_data){.name="video-mem",.avg_bw=3929000,.peak_bw=5551000};'
+if new not in s:
+    assert old in s, "sq2-venus-power.c video-mem ICC anchor not found"
+    p.write_text(s.replace(old, new, 1))
+    print("  patched sq2-venus-power.c video-mem ICC vote to 3929/5551 MB/s (4K60)")
+PY
 make -C "$KDIR" ARCH=arm64 LLVM=1 CONFIG_VIDEO_QCOM_VENUS=m M="$VDIR/external/venus" -j"$(nproc)" modules
 python3 - "$VDIR/external/venus/venus-core.ko" <<'PY'
 import sys
