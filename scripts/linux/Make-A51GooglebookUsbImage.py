@@ -116,11 +116,10 @@ done
 for req in super metadata misc userdata A51ESP; do
     [ -e "/dev/block/by-name/$req" ] || fail "missing-partition-$req"
 done
-mount -t vfat -o sync "$espdev" /media/esp || fail image-ESP-mount
+mount -t vfat -o rw,noatime "$espdev" /media/esp || fail image-ESP-mount
 echo "$ssd_disk" > /run/sq2-ssd-device
 mkdir -p /media/esp/a51-logs 2>/dev/null || true
-echo "A51_BOOT_SOURCE_SELECTED disk=$ssd_disk esp=$espdev" | tee /media/esp/a51-logs/01-ssd-ok.txt
-sync
+echo "A51_BOOT_SOURCE_SELECTED disk=$ssd_disk esp=$espdev" > /media/esp/a51-logs/01-ssd-ok.txt 2>/dev/null || true
 """
 
 A51_PREPARE_GPU = r"""#!/bin/busybox sh
@@ -940,6 +939,59 @@ esac
                 subprocess.run(["sh", "-n", str(hygiene)], check=True)
                 print("Patched bin/spx-service-hygiene-stage: disable touchpad-inhibitor (handled by a51-lid-kbd-watch)")
 
+        # Stop Surface-only background crash-loops & vermagic-mismatched module waits on Book S:
+        # 1) spx-speaker-dynamics spawns an ART app_process (org.surface.audio.DefaultDynamics)
+        #    and crash-loops ~19 times during boot on Book S.
+        spk_dyn_rc = root / "etc/googlebook-security/etc/init/spx-speaker-dynamics.rc"
+        if spk_dyn_rc.is_file():
+            sdt = spk_dyn_rc.read_text()
+            if "restart vendor.spx-speaker-dynamics" in sdt:
+                sdt = sdt.replace(
+                    "on property:sys.boot_completed=1 && property:init.svc.audioserver=running\n    restart vendor.spx-speaker-dynamics",
+                    "# Disabled on Xiaomi Book S 12.4 (Surface-only DefaultDynamics crash-loops)",
+                )
+                spk_dyn_rc.write_text(sdt)
+                print("Patched spx-speaker-dynamics.rc: disabled Surface-only crash-loop")
+
+        # 2) resource-monitor-start sleeps up to 10s waiting for Surface's BAT1 and tries to
+        #    insmod the sq2-vermagic sq2_battery_compat.ko. Keep thermal-info.json bind mount.
+        rm_start = root / "bin/resource-monitor-start"
+        if rm_start.is_file():
+            rmt = rm_start.read_text()
+            old_rm = (
+                "for n in $(seq 1 10); do\n"
+                "    [ ! -f /sys/class/power_supply/BAT1/energy_full_design ] || break\n"
+                "    sleep 1\n"
+                "done\n"
+                "if [ ! -d /sys/module/sq2_battery_compat ]; then\n"
+                "    insmod /etc/sq2-monitor/sq2_battery_compat.ko\n"
+                "fi\n"
+                "test -f /sys/class/power_supply/BAT1/charge_now\n"
+                "test -f /sys/class/power_supply/BAT1/state_of_health"
+            )
+            if old_rm in rmt:
+                rm_start.write_text(rmt.replace(old_rm, "# Book S uses qcom-battmgr-bat (no Surface BAT1 / sq2_battery_compat.ko)", 1))
+                os.chmod(rm_start, 0o755)
+                subprocess.run(["sh", "-n", str(rm_start)], check=True)
+                print("Patched bin/resource-monitor-start: skip 10s Surface BAT1 wait & sq2_battery_compat.ko")
+
+        # 3) power-input-boot tries to insmod sq2-vermagic /etc/sq2-power/*.ko (always failed
+        #    and exited early on Book S; Book S has built-in/a51 gpio_keys & pm8941-pwrkey
+        #    and uses a51-lid-kbd-watch instead of cover-input-watch).
+        pi_boot = root / "bin/power-input-boot"
+        if pi_boot.is_file():
+            pit = pi_boot.read_text()
+            old_pi = (
+                "for module in surface_aggregator_tabletsw gpio_keys pm8941-pwrkey; do\n"
+                '    insmod "/etc/sq2-power/$module.ko"\n'
+                "done"
+            )
+            if old_pi in pit:
+                pi_boot.write_text(pit.replace(old_pi, "exit 0 # Book S uses a51 kernel keys & a51-lid-kbd-watch", 1))
+                os.chmod(pi_boot, 0o755)
+                subprocess.run(["sh", "-n", str(pi_boot)], check=True)
+                print("Patched bin/power-input-boot: skip sq2-vermagic /etc/sq2-power/*.ko")
+
         hidl_stage = root / "bin/quest2-hidl-stage"
         if hidl_stage.is_file():
             hst = hidl_stage.read_text()
@@ -1208,7 +1260,7 @@ esac
         if anchor in init_s:
             init_s = init_s.replace(
                 anchor,
-                f"[ -d /media/esp/a51-logs ] && echo '{tag}' >> /media/esp/a51-logs/trace.txt && sync\n{anchor}",
+                f"[ -d /media/esp/a51-logs ] && echo '{tag}' >> /media/esp/a51-logs/trace.txt 2>/dev/null || true\n{anchor}",
             )
     # Disable Surface-only lower USB / touch calibration popups for first a51 bring-up
     for surf_line in (
@@ -1234,9 +1286,9 @@ esac
         "    fi\n"
         "  fi\n"
         "fi\n"
-        "cp -a /logs/. /media/esp/a51-logs/ 2>/dev/null || true\n"
-        "dmesg > /media/esp/a51-logs/dmesg-pre-android.txt 2>&1 || true\n"
-        "sync\n"
+        "( dmesg > /tmp/dmesg-pre-android.txt 2>&1 || true; "
+        "cp -a /logs/. /tmp/dmesg-pre-android.txt /media/esp/a51-logs/ 2>/dev/null || true; "
+        "rm -f /tmp/dmesg-pre-android.txt ) &\n"
         "( for _i in $(seq 1 60); do "
         "if [ \"$(nsenter -t 1 -m -r -- /system/bin/getprop sys.boot_completed 2>/dev/null)\" = 1 ]; then "
         "nsenter -t 1 -m -r -- /system/bin/settings put global device_name 'Xiaomi Book S 12.4' >/dev/null 2>&1 || true; "
@@ -1260,16 +1312,22 @@ esac
         "fi; "
         "break; fi; sleep 2; done ) &\n"
         "( for t in 45 90 180; do "
-        "sleep 45; mkdir -p /media/esp/a51-logs 2>/dev/null || true; "
-        "dmesg > /media/esp/a51-logs/dmesg-post-${t}s.txt 2>&1 || true; "
-        "cp -a /logs/video-runtime-boot.txt /logs/rmtfs.txt /logs/pd-mapper.txt /media/esp/a51-logs/ 2>/dev/null || true; "
-        "{ ls -la /dev/video* /dev/qcom_rmtfs* 2>&1; ip link 2>&1; } > /media/esp/a51-logs/el2-net-video-${t}s.txt 2>&1 || true; "
-        "ps > /media/esp/a51-logs/ps-post-${t}s.txt 2>&1 || true; "
-        "nsenter -t 1 -m -r -- /system/bin/getprop > /media/esp/a51-logs/getprop-post-${t}s.txt 2>&1 || true; "
-        "nsenter -t 1 -m -r -- /system/bin/logcat -d -b all -t 2000 > /media/esp/a51-logs/logcat-post-${t}s.txt 2>&1 || true; "
-        "nsenter -t 1 -m -r -- /system/bin/dumpsys SurfaceFlinger --list > /media/esp/a51-logs/sf-layers-${t}s.txt 2>&1 || true; "
-        "nsenter -t 1 -m -r -- /system/bin/dumpsys activity top > /media/esp/a51-logs/act-top-${t}s.txt 2>&1 || true; "
-        "sync; done ) &\n"
+        "sleep 45; D=/tmp/a51-dump; rm -rf \"$D\"; mkdir -p \"$D\" /media/esp/a51-logs 2>/dev/null || true; "
+        "dmesg > \"$D/dmesg-post-${t}s.txt\" 2>&1 || true; "
+        "cp -a /logs/video-runtime-boot.txt /logs/rmtfs.txt /logs/pd-mapper.txt \"$D/\" 2>/dev/null || true; "
+        "{ ls -la /dev/video* /dev/qcom_rmtfs* 2>&1; ip link 2>&1; } > \"$D/el2-net-video-${t}s.txt\" 2>&1 || true; "
+        "ps > \"$D/ps-post-${t}s.txt\" 2>&1 || true; "
+        "nsenter -t 1 -m -r -- /system/bin/getprop > \"$D/getprop-post-${t}s.txt\" 2>&1 || true; "
+        "if [ -f /media/esp/A51-DEBUG-LOGS ]; then "
+        "nsenter -t 1 -m -r -- /system/bin/logcat -d -b all -t 2000 > \"$D/logcat-post-${t}s.txt\" 2>&1 || true; "
+        "nsenter -t 1 -m -r -- /system/bin/dumpsys SurfaceFlinger --list > \"$D/sf-layers-${t}s.txt\" 2>&1 || true; "
+        "nsenter -t 1 -m -r -- /system/bin/dumpsys activity top > \"$D/act-top-${t}s.txt\" 2>&1 || true; "
+        "else "
+        "nsenter -t 1 -m -r -- /system/bin/logcat -d -b all -t 500 > \"$D/logcat-post-${t}s.txt\" 2>&1 || true; "
+        "fi; "
+        "cp -f \"$D\"/* /media/esp/a51-logs/ 2>/dev/null || true; "
+        "rm -rf \"$D\" 2>/dev/null || true; "
+        "done ) &\n"
         + handoff_line,
     )
     init_p.write_text(init_s)
