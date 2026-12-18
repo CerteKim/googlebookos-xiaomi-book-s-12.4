@@ -842,6 +842,52 @@ esac
             '            <Feature name="bitrate-modes" value="CBR" />\n'
             "        </MediaCodec>\n"
             "    </Encoders>\n"
+            "    <Decoders>\n"
+            '        <MediaCodec name="c2.sq2.avc.decoder" type="video/avc" rank="100">\n'
+            '            <Limit name="size" min="96x96" max="4096x4096" />\n'
+            '            <Limit name="alignment" value="2x2" />\n'
+            '            <Limit name="block-size" value="16x16" />\n'
+            '            <Limit name="block-count" range="1-65536" />\n'
+            '            <Limit name="blocks-per-second" range="1-1944000" />\n'
+            '            <Limit name="frame-rate" range="1-240" />\n'
+            '            <Limit name="bitrate" range="1-220000000" />\n'
+            '            <Limit name="concurrent-instances" max="8" />\n'
+            '            <Feature name="adaptive-playback" />\n'
+            "        </MediaCodec>\n"
+            '        <MediaCodec name="c2.sq2.hevc.decoder" type="video/hevc" rank="100">\n'
+            '            <Limit name="size" min="96x96" max="4096x4096" />\n'
+            '            <Limit name="alignment" value="2x2" />\n'
+            '            <Limit name="block-size" value="16x16" />\n'
+            '            <Limit name="block-count" range="1-65536" />\n'
+            '            <Limit name="blocks-per-second" range="1-1944000" />\n'
+            '            <Limit name="frame-rate" range="1-240" />\n'
+            '            <Limit name="bitrate" range="1-160000000" />\n'
+            '            <Limit name="concurrent-instances" max="8" />\n'
+            '            <Feature name="adaptive-playback" />\n'
+            "        </MediaCodec>\n"
+            '        <MediaCodec name="c2.sq2.vp8.decoder" type="video/x-vnd.on2.vp8" rank="100">\n'
+            '            <Limit name="size" min="96x96" max="4096x4096" />\n'
+            '            <Limit name="alignment" value="2x2" />\n'
+            '            <Limit name="block-size" value="16x16" />\n'
+            '            <Limit name="block-count" range="1-65536" />\n'
+            '            <Limit name="blocks-per-second" range="1-1944000" />\n'
+            '            <Limit name="frame-rate" range="1-120" />\n'
+            '            <Limit name="bitrate" range="1-100000000" />\n'
+            '            <Limit name="concurrent-instances" max="8" />\n'
+            '            <Feature name="adaptive-playback" />\n'
+            "        </MediaCodec>\n"
+            '        <MediaCodec name="c2.sq2.vp9.decoder" type="video/x-vnd.on2.vp9" rank="100">\n'
+            '            <Limit name="size" min="96x96" max="4096x4096" />\n'
+            '            <Limit name="alignment" value="2x2" />\n'
+            '            <Limit name="block-size" value="16x16" />\n'
+            '            <Limit name="block-count" range="1-65536" />\n'
+            '            <Limit name="blocks-per-second" range="1-1944000" />\n'
+            '            <Limit name="frame-rate" range="1-120" />\n'
+            '            <Limit name="bitrate" range="1-100000000" />\n'
+            '            <Limit name="concurrent-instances" max="8" />\n'
+            '            <Feature name="adaptive-playback" />\n'
+            "        </MediaCodec>\n"
+            "    </Decoders>\n"
             "</MediaCodecs>\n"
         )
         (c2_enc_dir / "media_codecs_sq2_c2_enc.xml").write_text(default_c2_xml)

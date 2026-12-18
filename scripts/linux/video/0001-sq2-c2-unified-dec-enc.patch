@@ -1,0 +1,404 @@
+--- a/probe/video/sq2-v4l2-session.h
++++ b/probe/video/sq2-v4l2-session.h
+@@ -45,7 +45,13 @@
+   int r=call(VIDIOC_QBUF,&b);if(!r)refill_[i]=false;return r;
+  }
+  int configureCapture(){
+-  if(source_)return -ENOTSUP; // Dynamic source changes require a later explicit reconfiguration path.
++  if(source_){
++   if(capOn_){stream(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,false);capOn_=false;}
++   capture_.clear();refill_.clear();
++   v4l2_requestbuffers clr{};clr.type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;clr.memory=V4L2_MEMORY_DMABUF;clr.count=0;
++   (void)call(VIDIOC_REQBUFS,&clr);
++   source_=false;
++  }
+   v4l2_format f{};f.type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;int r=call(VIDIOC_G_FMT,&f);if(r)return r;
+   auto& p=f.fmt.pix_mp;
+   if(p.pixelformat!=outputFormat_){p.pixelformat=outputFormat_;if((r=call(VIDIOC_S_FMT,&f)))return r;}
+@@ -109,7 +115,7 @@
+    int r=queueCapture(i,!reuseCapture_);if(r&&r!=-EAGAIN)return fail(r);
+   }
+   pollfd pfd{fd_,short(POLLIN|POLLPRI),0};int pr;do{pr=poll(&pfd,1,timeoutMs);}while(pr<0&&errno==EINTR);if(pr<0)return fail(-errno);
+-  for(unsigned n=0;n<32;n++){v4l2_event e{};int r=call(VIDIOC_DQEVENT,&e);if(r==-EAGAIN||r==-ENOENT)break;if(r)return fail(r);if(e.type==V4L2_EVENT_SOURCE_CHANGE&&(r=configureCapture()))return fail(r);}
++  for(unsigned n=0;n<32;n++){v4l2_event e{};int r=call(VIDIOC_DQEVENT,&e);if(r==-EAGAIN||r==-ENOENT)break;if(r)return fail(r);if(e.type==V4L2_EVENT_SOURCE_CHANGE&&(e.u.src_change.changes&V4L2_EVENT_SRC_CH_RESOLUTION)&&(r=configureCapture()))return fail(r);}
+   for(unsigned n=0;n<input_.size();n++){v4l2_plane p{};v4l2_buffer b{};b.type=V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;b.memory=V4L2_MEMORY_MMAP;b.length=1;b.m.planes=&p;int r=call(VIDIOC_DQBUF,&b);if(r==-EAGAIN)break;if(r)return fail(r);if(b.index>=input_.size()||!input_[b.index].busy||(b.flags&V4L2_BUF_FLAG_ERROR))return fail(-EIO);input_[b.index].busy=false;}
+   bool busy=false;for(auto& i:input_)busy|=i.busy;
+   if(drainRequested_&&!busy&&state_==State::Running){v4l2_decoder_cmd cmd{};cmd.cmd=V4L2_DEC_CMD_STOP;int r=call(VIDIOC_DECODER_CMD,&cmd);if(r)return fail(r);state_=State::Draining;}
+--- a/probe/video/sq2-c2-interface.h
++++ b/probe/video/sq2-c2-interface.h
+@@ -76,7 +76,8 @@
+       C2Config::LEVEL_HEVC_MAIN_5_1})}).withSetter(setProfileLevel).build());
+   }else addParameter(DefineParam(profileLevel,C2_PARAMKEY_PROFILE_LEVEL)
+    .withDefault(new C2StreamProfileLevelInfo::input(0u,C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,C2Config::LEVEL_AVC_5_2))
+-   .withFields({C2F(profileLevel,profile).oneOf({C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
++   .withFields({C2F(profileLevel,profile).oneOf({C2Config::PROFILE_AVC_BASELINE,
++    C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
+     C2Config::PROFILE_AVC_MAIN,C2Config::PROFILE_AVC_HIGH}),
+     C2F(profileLevel,level).oneOf({C2Config::LEVEL_AVC_1,C2Config::LEVEL_AVC_1B,
+      C2Config::LEVEL_AVC_1_1,C2Config::LEVEL_AVC_1_2,C2Config::LEVEL_AVC_1_3,
+--- a/probe/video/sq2-c2-v4l2-component.h
++++ b/probe/video/sq2-c2-v4l2-component.h
+@@ -34,6 +34,7 @@
+  };
+  Sq2DecodeSession session_;std::shared_ptr<C2BlockPool> pool_;const uint32_t codec_;uint32_t outputFormat_=V4L2_PIX_FMT_NV12;
+  bool directP010_=false;
++ uint32_t reportedW_=0,reportedH_=0;
+  Sq2AvcConfig config_,configured_;bool collectingConfig_=false;
+  std::set<uint64_t> outputInodes_;
+  // Import references retain allocator objects, never BufferQueue block ownership
+@@ -110,11 +111,15 @@
+   __android_log_print(ANDROID_LOG_INFO,"SQ2C2Lifecycle","NATIVE_CAPTURE fd=%d bytes=%zu width=%u height=%u count=%u",lease->fd,lease->bytes,g.width,g.height,g.count);
+   out={lease->fd,lease->bytes,lease};return 0;
+  }
+- void complete(uint64_t token,std::shared_ptr<C2Buffer> buffer,c2_status_t result,bool eos=false){
+-  auto fill=[buffer,result,eos](const std::unique_ptr<C2Work>& w){
++ void complete(uint64_t token,std::shared_ptr<C2Buffer> buffer,c2_status_t result,bool eos=false,uint32_t newW=0,uint32_t newH=0){
++  auto fill=[buffer,result,eos,newW,newH](const std::unique_ptr<C2Work>& w){
+    w->result=result;w->workletsProcessed=1;auto& output=w->worklets.front()->output;
+    output.flags=eos?C2FrameData::FLAG_END_OF_STREAM:C2FrameData::flags_t(0);output.ordinal=w->input.ordinal;
+-   output.buffers.clear();if(buffer)output.buffers.push_back(buffer);w->input.buffers.clear();
++   output.buffers.clear();
++   if(newW&&newH){
++    output.configUpdate.push_back(std::unique_ptr<C2Param>(new C2StreamPictureSizeInfo::output(0u,newW,newH)));
++   }
++   if(buffer)output.buffers.push_back(buffer);w->input.buffers.clear();
+   };
+   if(current_&&(*current_)->input.ordinal.frameIndex.peeku()==token)fill(*current_);else finish(token,fill);
+   pending_.erase(token);
+@@ -129,11 +134,18 @@
+   uint64_t rowBytes=uint64_t(g.width)*sampleBytes;
+   uint64_t uv=uint64_t(g.stride)*g.scanlines;
+   if(g.format!=outputFormat_||frame.offset||!g.width||!g.height||(g.width&1)||(g.height&1)||rowBytes>g.stride||uv+uint64_t(g.stride)*(g.height/2)>capacity||uv+uint64_t(g.stride)*(g.height/2-1)+rowBytes>frame.bytes){complete(frame.token,{},C2_CORRUPTED);return;}
++  uint32_t cfgW=0,cfgH=0;
++  if(g.width!=reportedW_||g.height!=reportedH_){
++   reportedW_=g.width;reportedH_=g.height;cfgW=g.width;cfgH=g.height;
++   C2StreamPictureSizeInfo::output sz(0u,g.width,g.height);
++   std::vector<std::unique_ptr<C2SettingResult>> failures;
++   (void)intf()->config_vb({&sz},C2_MAY_BLOCK,&failures);
++  }
+   if(lease&&lease->graphic){
+    // DQBUF completes device writes. Never requeue this lease: the session replaces
+    // it, while the shared graphic block remains owned by the downstream client.
+    ++timedFrames_;
+-   complete(frame.token,C2Buffer::CreateGraphicBuffer(lease->graphic->share(C2Rect(g.width,g.height),C2Fence())),C2_OK);
++   complete(frame.token,C2Buffer::CreateGraphicBuffer(lease->graphic->share(C2Rect(g.width,g.height),C2Fence())),C2_OK,false,cfgW,cfgH);
+    return;
+   }
+   std::shared_ptr<C2GraphicBlock> output;
+@@ -191,10 +203,33 @@
+   auto unmapped=Clock::now();
+   if(!good){complete(frame.token,{},C2_CORRUPTED);return;}
+   ++timedFrames_;fetchUs_+=micros(begin,fetched);mapUs_+=micros(fetched,mapped);copyUs_+=micros(mapped,copied);unmapUs_+=micros(copied,unmapped);
+-  complete(frame.token,C2Buffer::CreateGraphicBuffer(output->share(C2Rect(g.width,g.height),C2Fence())),C2_OK);
++  complete(frame.token,C2Buffer::CreateGraphicBuffer(output->share(C2Rect(g.width,g.height),C2Fence())),C2_OK,false,cfgW,cfgH);
+  }
+  void failPending(){auto all=pending_;for(auto token:all)complete(token,{},C2_CORRUPTED);}
+ public:
++ static bool findVenusDecoderNode(uint32_t codec,char* outPath,size_t outSize){
++  for(int i=0;i<64;++i){
++   char path[64]{};snprintf(path,sizeof(path),"/dev/video%d",i);
++   int fd=::open(path,O_RDWR|O_NONBLOCK|O_CLOEXEC);
++   if(fd<0)continue;
++   v4l2_capability cap{};
++   bool ok=(ioctl(fd,VIDIOC_QUERYCAP,&cap)==0)&&
++           (strncmp(reinterpret_cast<const char*>(cap.driver),"qcom-venus",10)==0);
++   uint32_t caps=(cap.capabilities&V4L2_CAP_DEVICE_CAPS)?cap.device_caps:cap.capabilities;
++   bool hasOut=false,hasCap=false;
++   if(ok&&(caps&V4L2_CAP_VIDEO_M2M_MPLANE)){
++    v4l2_fmtdesc f{};f.type=V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++    for(f.index=0;ioctl(fd,VIDIOC_ENUM_FMT,&f)==0;++f.index)
++     if(f.pixelformat==codec){hasOut=true;break;}
++    f={};f.type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++    for(f.index=0;ioctl(fd,VIDIOC_ENUM_FMT,&f)==0;++f.index)
++     if(f.pixelformat==V4L2_PIX_FMT_NV12){hasCap=true;break;}
++   }
++   ::close(fd);
++   if(hasOut&&hasCap){if(outPath&&outSize)snprintf(outPath,outSize,"%s",path);return true;}
++  }
++  return false;
++ }
+  explicit Sq2C2V4L2Component(const std::shared_ptr<C2ComponentInterface>& i,Sq2Codec codec=Sq2Codec::Avc):SimpleC2Component(i),codec_(sq2CodecInfo(codec).fourcc){}
+  c2_status_t onInit()override{return C2_OK;}
+  c2_status_t onStop()override{
+@@ -207,7 +242,7 @@
+   timedFrames_=fetchUs_=mapUs_=copyUs_=unmapUs_=syncUs_=yUs_=uvUs_=0;
+   int r=session_.close();fprintf(stderr,"SQ2_C2_SESSION_CLOSED result=%d\n",r);
+   __android_log_print(ANDROID_LOG_INFO,"SQ2C2Lifecycle","SESSION_CLOSED result=%d",r);
+-  pending_.clear();pool_.reset();config_.clear();configured_.clear();collectingConfig_=false;
++  pending_.clear();pool_.reset();config_.clear();configured_.clear();collectingConfig_=false;reportedW_=0;reportedH_=0;
+   if(!imports_.empty())__android_log_print(ANDROID_LOG_INFO,"SQ2C2Lifecycle","IMPORT_RELEASE count=%zu bytes=%zu",imports_.size(),importBytes_);
+   imports_.clear();importBytes_=0;
+   fprintf(stderr,"SQ2_C2_STOP_END result=%d\n",r);return r?C2_CORRUPTED:C2_OK;
+@@ -258,7 +293,12 @@
+    const char* direct=getenv("SQ2_P010_DIRECT");
+    directP010_=outputFormat_==V4L2_PIX_FMT_P010&&direct&&!strcmp(direct,"1");
+    pool_=pool;
+-   int r=session_.open("/dev/video0",codec_,size.width,size.height,[this](const Sq2Geometry& g,Sq2CaptureBuffer& b){return allocate(g,b);},[this](Sq2DecodedFrame f){deliver(std::move(f));},!directP010_,outputFormat_);
++   char devPath[64]{};
++   if(!findVenusDecoderNode(codec_,devPath,sizeof(devPath))){
++    __android_log_print(ANDROID_LOG_ERROR,"SQ2C2Lifecycle","NO_VENUS_DECODER_NODE codec=0x%x",codec_);
++    failPending();current_=nullptr;return;
++   }
++   int r=session_.open(devPath,codec_,size.width,size.height,[this](const Sq2Geometry& g,Sq2CaptureBuffer& b){return allocate(g,b);},[this](Sq2DecodedFrame f){deliver(std::move(f));},!directP010_,outputFormat_);
+    if(r){failPending();current_=nullptr;return;}
+   }
+   int r=0;
+--- a/probe/video/sq2-c2-enc-aidl-service.cpp
++++ b/probe/video/sq2-c2-enc-aidl-service.cpp
+@@ -1,6 +1,8 @@
+ #include "sq2-c2-enc-codecs.h"
+ #include "sq2-c2-enc-interface.h"
+ #include "sq2-c2-v4l2-encoder.h"
++#include "sq2-c2-interface.h"
++#include "sq2-c2-v4l2-component.h"
+ 
+ #include <codec2/aidl/ComponentStore.h>
+ #include <android/binder_manager.h>
+@@ -24,9 +26,37 @@
+         }
+     };
+ 
++    struct DecCodecInfo {
++        Sq2Codec codec;
++        const char *c2Name;
++        const char *mime;
++        uint32_t fourcc;
++        uint32_t maxWidth;
++        uint32_t maxHeight;
++        uint32_t maxFps;
++        uint32_t maxBitrate;
++    };
++
++    static std::vector<DecCodecInfo> probeDecoders() {
++        static constexpr DecCodecInfo kAll[] = {
++            { Sq2Codec::Avc,  "c2.sq2.avc.decoder",  "video/avc",           V4L2_PIX_FMT_H264, 4096, 4096, 240, 220000000u },
++            { Sq2Codec::Hevc, "c2.sq2.hevc.decoder", "video/hevc",          V4L2_PIX_FMT_HEVC, 4096, 4096, 240, 160000000u },
++            { Sq2Codec::Vp8,  "c2.sq2.vp8.decoder",  "video/x-vnd.on2.vp8", V4L2_PIX_FMT_VP8,  4096, 4096, 120, 100000000u },
++            { Sq2Codec::Vp9,  "c2.sq2.vp9.decoder",  "video/x-vnd.on2.vp9", V4L2_PIX_FMT_VP9,  4096, 4096, 120, 100000000u },
++        };
++        std::vector<DecCodecInfo> out;
++        for (const auto &c : kAll) {
++            if (Sq2C2V4L2Component::findVenusDecoderNode(c.fourcc, nullptr, 0)) {
++                out.push_back(c);
++            }
++        }
++        return out;
++    }
++
+     std::shared_ptr<C2ReflectorHelper> mReflector = std::make_shared<C2ReflectorHelper>();
+     Params mParams{mReflector};
+     std::vector<Sq2EncCodecInfo> mCodecs;
++    std::vector<DecCodecInfo> mDecoders;
+ 
+     const Sq2EncCodecInfo *findCodec(const std::string &name) const {
+         for (const auto &c : mCodecs) {
+@@ -35,36 +65,53 @@
+         return nullptr;
+     }
+ 
++    const DecCodecInfo *findDecoder(const std::string &name) const {
++        for (const auto &c : mDecoders) {
++            if (name == c.c2Name) return &c;
++        }
++        return nullptr;
++    }
++
+ public:
+-    Sq2EncStore() : mCodecs(sq2ProbeVenusEncoders()) {}
++    Sq2EncStore() : mCodecs(sq2ProbeVenusEncoders()), mDecoders(probeDecoders()) {}
+ 
+     const std::vector<Sq2EncCodecInfo> &codecs() const { return mCodecs; }
++    const std::vector<DecCodecInfo> &decoders() const { return mDecoders; }
+ 
+     C2String getName() const override { return "sq2.enc"; }
+ 
+     c2_status_t createInterface(C2String name,
+                                 std::shared_ptr<C2ComponentInterface> *out) override {
+-        const Sq2EncCodecInfo *info = findCodec(name);
+-        if (!info) {
+-            out->reset();
+-            return C2_NOT_FOUND;
+-        }
+-        auto impl = std::make_shared<Sq2EncInterface>(mReflector, *info);
+-        *out = std::make_shared<android::SimpleC2Interface<Sq2EncInterface>>(info->c2Name, 0, impl);
+-        return C2_OK;
++        if (const Sq2EncCodecInfo *info = findCodec(name)) {
++            auto impl = std::make_shared<Sq2EncInterface>(mReflector, *info);
++            *out = std::make_shared<android::SimpleC2Interface<Sq2EncInterface>>(info->c2Name, 0, impl);
++            return C2_OK;
++        }
++        if (const DecCodecInfo *dec = findDecoder(name)) {
++            auto impl = std::make_shared<Sq2DecodeInterface>(mReflector, 96, dec->maxWidth, 96, dec->maxHeight, dec->codec);
++            *out = std::make_shared<android::SimpleC2Interface<Sq2DecodeInterface>>(dec->c2Name, 0, impl);
++            return C2_OK;
++        }
++        out->reset();
++        return C2_NOT_FOUND;
+     }
+ 
+     c2_status_t createComponent(C2String name,
+                                 std::shared_ptr<C2Component> *out) override {
+-        const Sq2EncCodecInfo *info = findCodec(name);
+-        if (!info) {
+-            out->reset();
+-            return C2_NOT_FOUND;
+-        }
+-        auto impl = std::make_shared<Sq2EncInterface>(mReflector, *info);
+-        auto intf = std::make_shared<android::SimpleC2Interface<Sq2EncInterface>>(info->c2Name, 0, impl);
+-        *out = std::make_shared<Sq2C2V4l2Encoder>(intf, impl);
+-        return C2_OK;
++        if (const Sq2EncCodecInfo *info = findCodec(name)) {
++            auto impl = std::make_shared<Sq2EncInterface>(mReflector, *info);
++            auto intf = std::make_shared<android::SimpleC2Interface<Sq2EncInterface>>(info->c2Name, 0, impl);
++            *out = std::make_shared<Sq2C2V4l2Encoder>(intf, impl);
++            return C2_OK;
++        }
++        if (const DecCodecInfo *dec = findDecoder(name)) {
++            auto impl = std::make_shared<Sq2DecodeInterface>(mReflector, 96, dec->maxWidth, 96, dec->maxHeight, dec->codec);
++            auto intf = std::make_shared<android::SimpleC2Interface<Sq2DecodeInterface>>(dec->c2Name, 0, impl);
++            *out = std::make_shared<Sq2C2V4L2Component>(intf, dec->codec);
++            return C2_OK;
++        }
++        out->reset();
++        return C2_NOT_FOUND;
+     }
+ 
+     std::vector<std::shared_ptr<const C2Component::Traits>> listComponents() override {
+@@ -79,6 +126,16 @@
+             t->owner = getName();
+             result.push_back(t);
+         }
++        for (const auto &d : mDecoders) {
++            auto t = std::make_shared<C2Component::Traits>();
++            t->name = d.c2Name;
++            t->domain = C2Component::DOMAIN_VIDEO;
++            t->kind = C2Component::KIND_DECODER;
++            t->rank = 100;
++            t->mediaType = d.mime;
++            t->owner = getName();
++            result.push_back(t);
++        }
+         return result;
+     }
+ 
+@@ -151,6 +208,26 @@
+         printf("        </MediaCodec>\n");
+     }
+     printf("    </Encoders>\n");
++    if (!store.decoders().empty()) {
++        printf("    <Decoders>\n");
++        for (const auto &d : store.decoders()) {
++            uint32_t maxBlocks = (d.maxWidth / 16u) * (d.maxHeight / 16u);
++            uint64_t maxBps = static_cast<uint64_t>(3840 / 16) * (2160 / 16) * 60ULL;
++            printf("        <MediaCodec name=\"%s\" type=\"%s\" rank=\"100\">\n", d.c2Name, d.mime);
++            printf("            <Limit name=\"size\" min=\"96x96\" max=\"%ux%u\" />\n", d.maxWidth, d.maxHeight);
++            printf("            <Limit name=\"alignment\" value=\"2x2\" />\n");
++            printf("            <Limit name=\"block-size\" value=\"16x16\" />\n");
++            printf("            <Limit name=\"block-count\" range=\"1-%u\" />\n", maxBlocks);
++            printf("            <Limit name=\"blocks-per-second\" range=\"1-%llu\" />\n",
++                   static_cast<unsigned long long>(maxBps));
++            printf("            <Limit name=\"frame-rate\" range=\"1-%u\" />\n", d.maxFps);
++            printf("            <Limit name=\"bitrate\" range=\"1-%u\" />\n", d.maxBitrate);
++            printf("            <Limit name=\"concurrent-instances\" max=\"8\" />\n");
++            printf("            <Feature name=\"adaptive-playback\" />\n");
++            printf("        </MediaCodec>\n");
++        }
++        printf("    </Decoders>\n");
++    }
+     printf("</MediaCodecs>\n");
+     return 0;
+ }
+@@ -170,7 +247,7 @@
+ 
+     std::shared_ptr<C2ComponentInterface> rejected;
+     if (store->createInterface("c2.sq2.avc.encoder.secure", &rejected) != C2_NOT_FOUND ||
+-        store->createInterface("c2.sq2.avc.decoder", &rejected) != C2_NOT_FOUND) {
++        store->createInterface("c2.sq2.avc.decoder.secure", &rejected) != C2_NOT_FOUND) {
+         fprintf(stderr, "REJECT_CHECK_FAILED\n");
+         return 2;
+     }
+@@ -300,11 +377,11 @@
+     }
+     if (!serve) return 0;
+ 
+-    ABinderProcess_setThreadPoolMaxThreadCount(4);
++    ABinderProcess_setThreadPoolMaxThreadCount(8);
+     ABinderProcess_startThreadPool();
+     using Store = aidl::android::hardware::media::c2::utils::ComponentStore;
+     auto c2Store = std::make_shared<Sq2EncStore>();
+-    printf("SQ2_C2_ENC_STORE codecs=%zu\n", c2Store->codecs().size());
++    printf("SQ2_C2_STORE encoders=%zu decoders=%zu\n", c2Store->codecs().size(), c2Store->decoders().size());
+     auto store = ndk::SharedRefBase::make<Store>(c2Store);
+     if (store->status() != C2_OK) {
+         fprintf(stderr, "STORE_INIT_ERR=%d\n", store->status());
+--- a/probe/video/sq2-v4l2-enc-session.h
++++ b/probe/video/sq2-v4l2-enc-session.h
+@@ -98,15 +98,24 @@
+         sp.parm.output.timeperframe.denominator = std::clamp(p.fps, 1u, 240u);
+         (void)ioctl(mFd, VIDIOC_S_PARM, &sp);
+ 
+-        setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, static_cast<int32_t>(p.bitrateMode));
+-        setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE,
+-                static_cast<int32_t>(std::clamp(p.bitrate, 32000u, 160000000u)));
++        if (!setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, static_cast<int32_t>(p.bitrateMode))) {
++            setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
++        }
++        uint32_t targetBr = std::clamp(p.bitrate, 32000u, 160000000u);
++        uint32_t peakBr = std::clamp(
++                targetBr > 80000000u ? 160000000u : targetBr * 2u, 32000u, 160000000u);
++        setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, static_cast<int32_t>(targetBr));
++        setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, static_cast<int32_t>(peakBr));
+         setCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+                 static_cast<int32_t>(std::max(1u, p.gopSize)));
+         setCtrl(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+                 p.prependHeader ? V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME
+                                 : V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE);
+ 
++        int32_t maxQp = (targetBr >= 12000000u) ? 28 : (targetBr >= 6000000u ? 34 : 42);
++        int32_t initIQp = (targetBr >= 12000000u) ? 18 : 22;
++        int32_t initPQp = (targetBr >= 12000000u) ? 20 : 24;
++
+         if (p.codec == Sq2EncCodec::H264) {
+             if (!setCtrl(V4L2_CID_MPEG_VIDEO_H264_PROFILE, p.profile)) {
+                 setCtrl(V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
+@@ -114,11 +123,26 @@
+             if (!setCtrl(V4L2_CID_MPEG_VIDEO_H264_LEVEL, p.level)) {
+                 setCtrl(V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_5_1);
+             }
++            setCtrl(V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE,
++                    V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED);
++            if (p.profile != V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE &&
++                p.profile != V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE) {
++                setCtrl(V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
++                        V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC);
++            }
++            setCtrl(V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, initIQp);
++            setCtrl(V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, initPQp);
++            setCtrl(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, 10);
++            setCtrl(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, maxQp);
+         } else if (p.codec == Sq2EncCodec::HEVC) {
+             setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_PROFILE, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+             if (!setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, p.level)) {
+                 setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1);
+             }
++            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, initIQp);
++            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, initPQp);
++            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 10);
++            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, maxQp);
+         }
+ 
+         if (!allocMmapQueue(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 6, mOutBufs) ||
+@@ -179,8 +203,11 @@
+     bool updateBitrate(uint32_t bitrate) {
+         if (mFd < 0) return false;
+         mParams.bitrate = bitrate;
+-        return setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE,
+-                       static_cast<int32_t>(std::clamp(bitrate, 32000u, 160000000u)));
++        uint32_t targetBr = std::clamp(bitrate, 32000u, 160000000u);
++        uint32_t peakBr = std::clamp(
++                targetBr > 80000000u ? 160000000u : targetBr * 2u, 32000u, 160000000u);
++        setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, static_cast<int32_t>(peakBr));
++        return setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, static_cast<int32_t>(targetBr));
+     }
+ 
+     bool requestKeyFrame() {
