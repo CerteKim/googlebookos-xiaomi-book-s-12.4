@@ -369,6 +369,25 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
     sdmcore_so.write_bytes(sdm_bytes.replace(old_sdm, new_sdm, 1))
     print("Patched libsdmcore.so: restrict DPU video underlay to bottom-most/fullscreen layer (index == 0)")
 
+    # 3b1b. Optional locally rebuilt Mesa 26.2.4 Freedreno GLES/EGL libraries (from Build-A51Mesa.sh),
+    # carrying the fd_bo_cache_alloc purged-freelist leak fix.
+    mesa_out = WORK / "out/mesa"
+    gb_lib64 = root / "etc/googlebook-security/lib64"
+    if mesa_out.is_dir() and gb_lib64.is_dir():
+        mesa_map = {
+            "libgallium_dri.so": (gb_lib64 / "libgallium_dri.so", 0o644),
+            "libdrm.so": (gb_lib64 / "libdrm.so", 0o644),
+            "libEGL_freedreno.so": (gb_lib64 / "egl/libEGL_freedreno.so", 0o755),
+            "libGLESv1_CM_freedreno.so": (gb_lib64 / "egl/libGLESv1_CM_freedreno.so", 0o644),
+            "libGLESv2_freedreno.so": (gb_lib64 / "egl/libGLESv2_freedreno.so", 0o644),
+        }
+        if all((mesa_out / k).is_file() for k in mesa_map):
+            for name, (dst, mode) in mesa_map.items():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(mesa_out / name, dst)
+                os.chmod(dst, mode)
+            print("Installed rebuilt Mesa 26.2.4 Freedreno GLES/EGL libraries from out/mesa/")
+
     # 3b2. Patch vendor.qti.hardware.display.allocator-service QuestAllocator::supports():
     # Allow RGBA_8888 + VIDEO_ENCODER (0x10000) combined with GPU_RENDER_TARGET|GPU_TEXTURE|CPU_READ (0x10303)
     # for Android VirtualDisplay screen recording (instead of rejecting anything other than 0x10033).
