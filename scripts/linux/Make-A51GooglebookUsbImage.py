@@ -354,20 +354,21 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
     sdedrm_so.write_bytes(so_bytes.replace(old_seq, new_seq, 1))
     print("Patched libsdedrm.so: DRMConnector::GetInfo primary check eDP(14) -> DSI(16)")
 
-    # 3b1. Patch libsdmcore.so Strategy::GetDpuOverlayIndices() so DPU hardware video
-    # underlay (kCompositionSDE) is only selected for bottom-most/fullscreen video (index == 0).
-    # In Android 17 desktop mode, windowed videos sit at index > 0 above wallpaper/other windows;
-    # forcing them to the bottom DPU underlay causes ClearClientTarget Z-order flicker.
+    # 3b1. Patch libsdmcore.so Strategy::GetDpuOverlayIndices() to always return an empty
+    # vector (disabling DPU hardware video underlays / kCompositionSDE completely).
+    # In Android 17 desktop mode, even restricting to index == 0 still lets Chrome's
+    # opaque ChromeChildSurface (z=-1, NV12 Venus video) land at index == 0 whenever
+    # Chrome covers/hides the wallpaper (fullscreen or maximized), causing flicker.
     sdmcore_so = root / "etc/sq2-qti-system/root/lib64/sq2-qti-display/libsdmcore.so"
     assert sdmcore_so.is_file(), f"Missing {sdmcore_so}"
     sdm_bytes = sdmcore_so.read_bytes()
-    # 6b568..6b57c: ldr w9,[sp,#0x3c]; ldr w10,[x8,#8]; add w8,w9,#1; str w8,[sp,#0x3c]; cmp w8,w10; b.hs 0x6ba48
-    # Patch b.hs 0x6ba48 (54002662) -> b 0x6ba48 (14000133) so only index==0 is considered.
-    old_sdm = bytes.fromhex("e93f40b90a0940b928050011e83f00b91f010a6b62260054")
-    new_sdm = bytes.fromhex("e93f40b90a0940b928050011e83f00b91f010a6b33010014")
-    assert sdm_bytes.count(old_sdm) == 1, f"Unexpected GetDpuOverlayIndices loop anchor count: {sdm_bytes.count(old_sdm)}"
+    # 6b3c8..6b3dc: sub sp,sp,#0xe0; stp d11,d10,[sp,#0x60]; stp d9,d8,[sp,#0x70]; stp x29,x30,[sp,#0x80]; stp x28,x27,[sp,#0x90]
+    # Replace entry with: stp xzr, xzr, [x8]; str xzr, [x8, #0x10]; ret (return std::vector<uint32_t>{}).
+    old_sdm = bytes.fromhex("ff8303d1eb2b066de923076dfd7b08a9fc6f09a9")
+    new_sdm = bytes.fromhex("1f7d00a91f0900f9c0035fd6fd7b08a9fc6f09a9")
+    assert sdm_bytes.count(old_sdm) == 1, f"Unexpected GetDpuOverlayIndices entry anchor count: {sdm_bytes.count(old_sdm)}"
     sdmcore_so.write_bytes(sdm_bytes.replace(old_sdm, new_sdm, 1))
-    print("Patched libsdmcore.so: restrict DPU video underlay to bottom-most/fullscreen layer (index == 0)")
+    print("Patched libsdmcore.so: disable DPU hardware overlays (GetDpuOverlayIndices -> {})")
 
     # 3b1b. Optional locally rebuilt Mesa 26.2.4 Freedreno GLES/EGL libraries (from Build-A51Mesa.sh),
     # carrying the fd_bo_cache_alloc purged-freelist leak fix.
