@@ -920,6 +920,25 @@ esac
             if bt_added:
                 ptxt = ptxt.rstrip("\n") + "\n" + "\n".join(bt_added) + "\n"
                 print("Patched etc/googlebook-security/build.prop: keep Bluetooth ACL alive & HID wakeup on suspend")
+            # Lower touch-to-photon latency on the 60 Hz rotated panel:
+            # tighten SurfaceFlinger App/SF work durations, disable GL backpressure stall,
+            # and bypass Android's 5 ms touch resampling buffer.
+            if "debug.sf.enable_gl_backpressure=1" in ptxt:
+                ptxt = ptxt.replace("debug.sf.enable_gl_backpressure=1", "debug.sf.enable_gl_backpressure=0")
+            sf_lines = [
+                "debug.sf.use_phase_offsets_as_durations=1",
+                "debug.sf.late.sf.duration=8000000",
+                "debug.sf.late.app.duration=12000000",
+                "debug.sf.early.sf.duration=16600000",
+                "debug.sf.early.app.duration=16600000",
+                "debug.sf.earlyGl.sf.duration=16600000",
+                "debug.sf.earlyGl.app.duration=16600000",
+                "ro.input.resampling=0",
+            ]
+            sf_added = [ln for ln in sf_lines if ln.split("=")[0] + "=" not in ptxt]
+            if sf_added:
+                ptxt = ptxt.rstrip("\n") + "\n" + "\n".join(sf_added) + "\n"
+                print("Patched etc/googlebook-security/build.prop: low-latency 60 Hz SF phase durations & ro.input.resampling=0")
             gb_prop.write_text(ptxt)
 
         # SPX service hygiene already disables udsattestation, timberslide, and suspend_diagnostics;
@@ -975,22 +994,31 @@ esac
                 subprocess.run(["sh", "-n", str(rm_start)], check=True)
                 print("Patched bin/resource-monitor-start: skip 10s Surface BAT1 wait & sq2_battery_compat.ko")
 
-        # 3) power-input-boot tries to insmod sq2-vermagic /etc/sq2-power/*.ko (always failed
-        #    and exited early on Book S; Book S has built-in/a51 gpio_keys & pm8941-pwrkey
-        #    and uses a51-lid-kbd-watch instead of cover-input-watch).
+        # 3) power-input-boot spawns Surface's 0.5s touch-resume-watch (for eDP/iptsd) and
+        #    tries to insmod sq2-vermagic /etc/sq2-power/*.ko (always failed and exited early
+        #    on Book S; Book S has built-in/a51 gpio_keys & pm8941-pwrkey and uses
+        #    i2c-hid-of + a51-lid-kbd-watch instead of iptsd/cover-input-watch).
         pi_boot = root / "bin/power-input-boot"
         if pi_boot.is_file():
             pit = pi_boot.read_text()
+            old_trw = (
+                "if [ -x /bin/touch-resume-watch ]; then\n"
+                "    /bin/touch-resume-watch > /logs/touch-resume.txt 2>&1 &\n"
+                "fi\n"
+            )
+            if old_trw in pit:
+                pit = pit.replace(old_trw, "", 1)
             old_pi = (
                 "for module in surface_aggregator_tabletsw gpio_keys pm8941-pwrkey; do\n"
                 '    insmod "/etc/sq2-power/$module.ko"\n'
                 "done"
             )
             if old_pi in pit:
-                pi_boot.write_text(pit.replace(old_pi, "exit 0 # Book S uses a51 kernel keys & a51-lid-kbd-watch", 1))
-                os.chmod(pi_boot, 0o755)
-                subprocess.run(["sh", "-n", str(pi_boot)], check=True)
-                print("Patched bin/power-input-boot: skip sq2-vermagic /etc/sq2-power/*.ko")
+                pit = pit.replace(old_pi, "exit 0 # Book S uses a51 kernel keys & a51-lid-kbd-watch", 1)
+            pi_boot.write_text(pit)
+            os.chmod(pi_boot, 0o755)
+            subprocess.run(["sh", "-n", str(pi_boot)], check=True)
+            print("Patched bin/power-input-boot: disable idle touch-resume-watch & sq2-vermagic /etc/sq2-power/*.ko")
 
         hidl_stage = root / "bin/quest2-hidl-stage"
         if hidl_stage.is_file():
@@ -1298,7 +1326,7 @@ esac
         "nsenter -t 1 -m -r -- /system/bin/settings put global captive_portal_fallback_url http://connect.rom.miui.com/generate_204 >/dev/null 2>&1 || true; "
         "nsenter -t 1 -m -r -- /system/bin/settings put global captive_portal_use_https 1 >/dev/null 2>&1 || true; "
         "nsenter -t 1 -m -r -- /system/bin/settings put global disable_window_blurs 1 >/dev/null 2>&1 || true; "
-        "echo 50 > /sys/class/devfreq/2c00000.gpu/polling_interval 2>/dev/null || true; "
+        "echo 10 > /sys/class/devfreq/2c00000.gpu/polling_interval 2>/dev/null || true; "
         "for _p in /sys/devices/system/cpu/cpufreq/policy*; do echo 2000 > \"$_p/schedutil/rate_limit_us\" 2>/dev/null || true; done; "
         "for _d in /sys/bus/platform/devices/*.usb /sys/bus/platform/devices/xhci-hcd.*.auto /sys/bus/platform/devices/88e*.phy; do "
         "[ -w \"$_d/power/control\" ] && echo auto > \"$_d/power/control\" 2>/dev/null || true; done; "
