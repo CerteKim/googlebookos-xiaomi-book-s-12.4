@@ -354,21 +354,22 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
     sdedrm_so.write_bytes(so_bytes.replace(old_seq, new_seq, 1))
     print("Patched libsdedrm.so: DRMConnector::GetInfo primary check eDP(14) -> DSI(16)")
 
-    # 3b1. Patch libsdmcore.so Strategy::GetDpuOverlayIndices() to always return an empty
-    # vector (disabling DPU hardware video underlays / kCompositionSDE completely).
-    # In Android 17 desktop mode, even restricting to index == 0 still lets Chrome's
-    # opaque ChromeChildSurface (z=-1, NV12 Venus video) land at index == 0 whenever
-    # Chrome covers/hides the wallpaper (fullscreen or maximized), causing flicker.
+    # 3b1. Patch libsdmcore.so Strategy::GetDpuOverlayIndices() so DPU hardware video
+    # underlay (kCompositionSDE) is only selected for bottom-most/fullscreen video (index == 0).
+    # In Android 17 desktop mode, windowed videos sit at index > 0 above wallpaper/other windows;
+    # forcing them to the bottom DPU underlay causes ClearClientTarget Z-order flicker.
+    # (Users who still hit overlay glitches on a specific workload can toggle
+    # "Disable HW overlays" in Developer Options.)
     sdmcore_so = root / "etc/sq2-qti-system/root/lib64/sq2-qti-display/libsdmcore.so"
     assert sdmcore_so.is_file(), f"Missing {sdmcore_so}"
     sdm_bytes = sdmcore_so.read_bytes()
-    # 6b3c8..6b3dc: sub sp,sp,#0xe0; stp d11,d10,[sp,#0x60]; stp d9,d8,[sp,#0x70]; stp x29,x30,[sp,#0x80]; stp x28,x27,[sp,#0x90]
-    # Replace entry with: stp xzr, xzr, [x8]; str xzr, [x8, #0x10]; ret (return std::vector<uint32_t>{}).
-    old_sdm = bytes.fromhex("ff8303d1eb2b066de923076dfd7b08a9fc6f09a9")
-    new_sdm = bytes.fromhex("1f7d00a91f0900f9c0035fd6fd7b08a9fc6f09a9")
-    assert sdm_bytes.count(old_sdm) == 1, f"Unexpected GetDpuOverlayIndices entry anchor count: {sdm_bytes.count(old_sdm)}"
+    # 6b568..6b57c: ldr w9,[sp,#0x3c]; ldr w10,[x8,#8]; add w8,w9,#1; str w8,[sp,#0x3c]; cmp w8,w10; b.hs 0x6ba48
+    # Patch b.hs 0x6ba48 (54002662) -> b 0x6ba48 (14000133) so only index==0 is considered.
+    old_sdm = bytes.fromhex("e93f40b90a0940b928050011e83f00b91f010a6b62260054")
+    new_sdm = bytes.fromhex("e93f40b90a0940b928050011e83f00b91f010a6b33010014")
+    assert sdm_bytes.count(old_sdm) == 1, f"Unexpected GetDpuOverlayIndices loop anchor count: {sdm_bytes.count(old_sdm)}"
     sdmcore_so.write_bytes(sdm_bytes.replace(old_sdm, new_sdm, 1))
-    print("Patched libsdmcore.so: disable DPU hardware overlays (GetDpuOverlayIndices -> {})")
+    print("Patched libsdmcore.so: restrict DPU video underlay to bottom-most/fullscreen layer (index == 0)")
 
     # 3b1b. Optional locally rebuilt Mesa 26.2.4 Freedreno GLES/EGL libraries (from Build-A51Mesa.sh),
     # carrying the fd_bo_cache_alloc purged-freelist leak fix.
@@ -904,12 +905,40 @@ esac
 
         # Android's Codec2InfoBuilder filters out non-AVC vendor C2 codecs (HEVC/VP8)
         # when debug.stagefright.ccodec=1; set =4 so all c2.sq2.* encoders are exposed.
+        # Also keep Bluetooth ACL connections alive and HID wakeup enabled on screen-off
+        # (from googlebook-nabu v1.0.8; desktop AdapterSuspend disconnects audio/HID by default).
         gb_prop = root / "etc/googlebook-security/build.prop"
         if gb_prop.is_file():
             ptxt = gb_prop.read_text()
             if "debug.stagefright.ccodec=1" in ptxt:
-                gb_prop.write_text(ptxt.replace("debug.stagefright.ccodec=1", "debug.stagefright.ccodec=4"))
+                ptxt = ptxt.replace("debug.stagefright.ccodec=1", "debug.stagefright.ccodec=4")
                 print("Patched etc/googlebook-security/build.prop: debug.stagefright.ccodec=1 -> 4 (enable HEVC/VP8 C2 encoders)")
+            bt_lines = [
+                "bluetooth.power.suspend.disconnect_acl.enabled=false",
+                "bluetooth.power.suspend.hid_wake_up.enabled=true",
+            ]
+            bt_added = [ln for ln in bt_lines if ln.split("=")[0] + "=" not in ptxt]
+            if bt_added:
+                ptxt = ptxt.rstrip("\n") + "\n" + "\n".join(bt_added) + "\n"
+                print("Patched etc/googlebook-security/build.prop: keep Bluetooth ACL alive & HID wakeup on suspend")
+            gb_prop.write_text(ptxt)
+
+        # SPX service hygiene already disables udsattestation, timberslide, and suspend_diagnostics;
+        # also disable touchpad-inhibitor because a51-lid-kbd-watch handles SW_LID directly.
+        hygiene = root / "bin/spx-service-hygiene-stage"
+        if hygiene.is_file():
+            hyt = hygiene.read_text()
+            old_ti = (
+                "if ! has_lid_switch; then\n"
+                "    disable_service_rc vendor/etc/init/touchpad-inhibitor-service.rc no_lid_switch\n"
+                "fi"
+            )
+            new_ti = "disable_service_rc vendor/etc/init/touchpad-inhibitor-service.rc a51_lid_kbd_watch"
+            if old_ti in hyt:
+                hygiene.write_text(hyt.replace(old_ti, new_ti, 1))
+                os.chmod(hygiene, 0o755)
+                subprocess.run(["sh", "-n", str(hygiene)], check=True)
+                print("Patched bin/spx-service-hygiene-stage: disable touchpad-inhibitor (handled by a51-lid-kbd-watch)")
 
         hidl_stage = root / "bin/quest2-hidl-stage"
         if hidl_stage.is_file():
