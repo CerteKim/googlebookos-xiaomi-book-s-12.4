@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Build Mesa 26.2.4 Freedreno GLES/EGL libraries for GooglebookOS Android 17 (API 35, arm64).
 #
-# Uses the exact pinned Mesa 26.2.4 + libdrm 2.4.133 + expat 2.5.0 + mapper5/UBWC/GMEM/disk-cache
-# patches from the pinned googlebookos_surface_pro_x reference repo, plus our local fix:
+# Uses the exact pinned Mesa 26.2.4 + libdrm 2.4.133 + expat 2.5.0 + mapper5/multiplane
+# patches matching the shipped v1.0.5 donor prebuilt (pre-ea97ddd; intentionally omitting
+# the optional ea97ddd EGL-UBWC / MSAA-GMEM / disk-cache patches that are absent from the
+# donor libs and regress EGL surfaces + YouTube playback when vendor.gralloc.disable_ubwc=0),
+# plus our local fix:
 #   scripts/linux/mesa/0001-freedreno-bo-cache-free-purged-freelist-on-hit.patch
 #
 # On x86_64 hosts, uses Android NDK r28c's aarch64-linux-android35-clang directly.
@@ -107,13 +110,8 @@ PY
   patch --batch --fuzz=0 -p1 -d "$SRC" -i "$BLD/mapper5.patch"
   python3 "$REF/scripts/patch-mesa-sq2-multiplane.py" \
     "$SRC/src/util/u_gralloc/u_gralloc_vm_mapper5.cpp"
-  for p in \
-    "$REF/patches/mesa-26.2.4-freedreno-msaa-zsbuf-gmem.patch" \
-    "$REF/patches/mesa-26.2.4-android-egl-ubwc.patch" \
-    "$REF/patches/mesa-26.2.4-disk-cache-blob-get-two-step.patch" \
-    "$SCRIPT_DIR/mesa/0001-freedreno-bo-cache-free-purged-freelist-on-hit.patch"; do
-    patch --batch --fuzz=0 -p1 -d "$SRC" -i "$p"
-  done
+  patch --batch --fuzz=0 -p1 -d "$SRC" \
+    -i "$SCRIPT_DIR/mesa/0001-freedreno-bo-cache-free-purged-freelist-on-hit.patch"
   touch "$STAMP"
 fi
 
