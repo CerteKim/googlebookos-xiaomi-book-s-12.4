@@ -505,6 +505,22 @@ patch_file("drivers/power/supply/qcom_battmgr.c", [
         "\tPOWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,\n",
     ),
 ])
+
+# pinctrl-sc8180x.c: PDC dual-edge errata (from linux-a51 223eaa7aef79)
+# SC8180X PDC hardware drops falling edges under PDC_EDGE_DUAL, breaking
+# SW_LID (GPIO 121 / PDC 89) and stylus pen-detect (GPIO 97 / 189).
+patch_file("drivers/pinctrl/qcom/pinctrl-sc8180x.c", [
+    (
+        "sc8180x_wakeirq_dual_edge_errata",
+        "\t.wakeirq_map = sc8180x_pdc_map,\n"
+        "\t.nwakeirq_map = ARRAY_SIZE(sc8180x_pdc_map),\n"
+        "};\n",
+        "\t.wakeirq_map = sc8180x_pdc_map,\n"
+        "\t.nwakeirq_map = ARRAY_SIZE(sc8180x_pdc_map),\n"
+        "\t.wakeirq_dual_edge_errata = true,\n"
+        "};\n",
+    ),
+])
 PY
 
 # 8. phy-qcom-qmp-combo.c: apply GooglebookOS QMP combo USB3+DP lifecycle patch
@@ -532,7 +548,8 @@ git add \
   drivers/phy/qualcomm/phy-qcom-qmp-combo.c \
   drivers/remoteproc/remoteproc_sysfs.c \
   drivers/soc/qcom/rmtfs_mem.c \
-  drivers/power/supply/qcom_battmgr.c
+  drivers/power/supply/qcom_battmgr.c \
+  drivers/pinctrl/qcom/pinctrl-sc8180x.c
 
 if git diff --cached --quiet; then
   echo "nothing to commit"
@@ -546,6 +563,7 @@ else
     -m "  - sound/soc/qcom/sdm845: xiaomi,book-12.4-sndcard" \
     -m "  - drm/bridge/aux-hpd-bridge: cache and replay boot-time HPD on hpd_enable" \
     -m "  - soc/qcom/pmic_glink_altmode: log SC8180X altmode enable/notify" \
-    -m "  - phy/qcom/phy-qcom-qmp-combo: spx-qmp-lifecycle USB3+DP concurrency fix"
+    -m "  - phy/qcom/phy-qcom-qmp-combo: spx-qmp-lifecycle USB3+DP concurrency fix" \
+    -m "  - pinctrl/qcom/sc8180x: set wakeirq_dual_edge_errata for lid/pen PDC IRQs"
 fi
 git log --oneline -4
