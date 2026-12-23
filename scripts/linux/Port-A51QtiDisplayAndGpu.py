@@ -45,6 +45,66 @@ def run(cmd, cwd=KDIR, input_bytes=None):
     subprocess.run(cmd, cwd=cwd, input=input_bytes, check=True)
 
 
+def align_a680_gmem_base_2m():
+    """Align Adreno 680 UCHE GMEM base to SZ_2M (from linux-a51 82ca6c27839c).
+
+    SPX patch 0003-drm-msm-a6xx-Fix-GMEM-range-on-a680.patch sets the base to 0,
+    which avoids the 0x100000 bit-20 wrap but leaves [0x0, 0x1fffff] (including
+    VA 0) inside the UCHE GMEM window.  Match downstream KGSL and linux-a51 by
+    using SZ_2M (0x200000) instead.
+    """
+    a6xx = KDIR / "drivers/gpu/drm/msm/adreno/a6xx_gpu.c"
+    a6xx_src = a6xx.read_text()
+    old_a6xx = (
+        "\t\telse if (adreno_is_a680(adreno_gpu))\n"
+        "\t\t\tgmem_range_min = 0;\n"
+        "\n"
+        "\t\t/* Set the GMEM VA range [0x100000:0x100000 + gpu->gmem - 1] */"
+    )
+    new_a6xx = (
+        "\t\telse if (adreno_is_a680(adreno_gpu))\n"
+        "\t\t\tgmem_range_min = SZ_2M;\n"
+        "\n"
+        "\t\t/* Set the GMEM VA range [gmem_range_min:gmem_range_min + gpu->gmem - 1] */"
+    )
+    if new_a6xx in a6xx_src:
+        print("  already applied: a6xx_gpu.c (a680 gmem_range_min = SZ_2M)")
+    else:
+        assert a6xx_src.count(old_a6xx) == 1, "a6xx_gpu.c a680 gmem_range_min anchor not found"
+        a6xx.write_text(a6xx_src.replace(old_a6xx, new_a6xx, 1))
+        print("  patched: a6xx_gpu.c (a680 gmem_range_min = SZ_2M)")
+
+    adreno = KDIR / "drivers/gpu/drm/msm/adreno/adreno_gpu.c"
+    adreno_src = adreno.read_text()
+    old_adreno = (
+        "\tcase MSM_PARAM_GMEM_BASE:\n"
+        "\t\tif (adreno_is_a650_family(adreno_gpu) ||\n"
+        "\t\t    adreno_is_a740_family(adreno_gpu) ||\n"
+        "\t\t    adreno_is_a680(adreno_gpu))\n"
+        "\t\t\t*value = 0;\n"
+        "\t\telse\n"
+        "\t\t\t*value = 0x100000;\n"
+        "\t\treturn 0;"
+    )
+    new_adreno = (
+        "\tcase MSM_PARAM_GMEM_BASE:\n"
+        "\t\tif (adreno_is_a650_family(adreno_gpu) ||\n"
+        "\t\t    adreno_is_a740_family(adreno_gpu))\n"
+        "\t\t\t*value = 0;\n"
+        "\t\telse if (adreno_is_a680(adreno_gpu))\n"
+        "\t\t\t*value = SZ_2M;\n"
+        "\t\telse\n"
+        "\t\t\t*value = SZ_1M;\n"
+        "\t\treturn 0;"
+    )
+    if new_adreno in adreno_src:
+        print("  already applied: adreno_gpu.c (a680 MSM_PARAM_GMEM_BASE = SZ_2M)")
+    else:
+        assert adreno_src.count(old_adreno) == 1, "adreno_gpu.c MSM_PARAM_GMEM_BASE anchor not found"
+        adreno.write_text(adreno_src.replace(old_adreno, new_adreno, 1))
+        print("  patched: adreno_gpu.c (a680 MSM_PARAM_GMEM_BASE = SZ_2M)")
+
+
 def main():
     assert KDIR.is_dir(), f"Missing kernel tree: {KDIR}"
     assert REF.is_dir(), f"Missing reference repo: {REF}"
@@ -54,6 +114,7 @@ def main():
     )
     if COMMIT_SUBJECT in log_out.splitlines():
         print(f"Already applied: {COMMIT_SUBJECT}")
+        align_a680_gmem_base_2m()
         return
 
     status = subprocess.check_output(["git", "status", "--porcelain"], cwd=KDIR, text=True)
@@ -103,6 +164,8 @@ def main():
         run(
             ["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-p1", "-i", str(pf)],
         )
+
+    align_a680_gmem_base_2m()
 
     print("== 5. Commit to a51 kernel tree ==")
     run(["git", "add", "-A"])
