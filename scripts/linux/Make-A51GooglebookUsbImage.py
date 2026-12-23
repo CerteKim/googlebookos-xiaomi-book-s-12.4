@@ -303,8 +303,13 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
     sens_cfg_dst = root / "etc/spx-sensors/rpc-root/sensors/config"
     sens_soc_dst = root / "etc/spx-sensors/rpc-root/socinfo"
     if sens_dropin.is_dir() and sens_cfg_dst.is_dir():
+        # Preserve SPX v1.1.0 spx_power_island.json (disables SLPI island mode to prevent stalls).
+        power_island_src = sens_cfg_dst / "spx_power_island.json"
+        power_island_bytes = power_island_src.read_bytes() if power_island_src.is_file() else None
         shutil.rmtree(sens_cfg_dst)
         shutil.copytree(sens_dropin, sens_cfg_dst)
+        if power_island_bytes is not None:
+            (sens_cfg_dst / "spx_power_island.json").write_bytes(power_island_bytes)
         if sens_soc_dst.is_symlink() or sens_soc_dst.exists():
             if sens_soc_dst.is_dir() and not sens_soc_dst.is_symlink():
                 shutil.rmtree(sens_soc_dst)
@@ -353,22 +358,11 @@ def patch_initramfs(root: Path, krel: str, mods_src: Path):
     sdedrm_so.write_bytes(so_bytes.replace(old_seq, new_seq, 1))
     print("Patched libsdedrm.so: DRMConnector::GetInfo primary check eDP(14) -> DSI(16)")
 
-    # 3b1. Patch libsdmcore.so Strategy::GetDpuOverlayIndices() so DPU hardware video
-    # underlay (kCompositionSDE) is only selected for bottom-most/fullscreen video (index == 0).
-    # In Android 17 desktop mode, windowed videos sit at index > 0 above wallpaper/other windows;
-    # forcing them to the bottom DPU underlay causes ClearClientTarget Z-order flicker.
-    # (Users who still hit overlay glitches on a specific workload can toggle
-    # "Disable HW overlays" in Developer Options.)
+    # 3b1. Keep upstream v1.1.0 libsdmcore.so verbatim (6-layer DPU RGB+YUV hardware
+    # composition + VSync dedup); previous v1.0.2 GetDpuOverlayIndices workaround is
+    # no longer needed now that video-mem ICC bandwidth and UBWC HBB=15 are fixed.
     sdmcore_so = root / "etc/sq2-qti-system/root/lib64/sq2-qti-display/libsdmcore.so"
     assert sdmcore_so.is_file(), f"Missing {sdmcore_so}"
-    sdm_bytes = sdmcore_so.read_bytes()
-    # 6b568..6b57c: ldr w9,[sp,#0x3c]; ldr w10,[x8,#8]; add w8,w9,#1; str w8,[sp,#0x3c]; cmp w8,w10; b.hs 0x6ba48
-    # Patch b.hs 0x6ba48 (54002662) -> b 0x6ba48 (14000133) so only index==0 is considered.
-    old_sdm = bytes.fromhex("e93f40b90a0940b928050011e83f00b91f010a6b62260054")
-    new_sdm = bytes.fromhex("e93f40b90a0940b928050011e83f00b91f010a6b33010014")
-    assert sdm_bytes.count(old_sdm) == 1, f"Unexpected GetDpuOverlayIndices loop anchor count: {sdm_bytes.count(old_sdm)}"
-    sdmcore_so.write_bytes(sdm_bytes.replace(old_sdm, new_sdm, 1))
-    print("Patched libsdmcore.so: restrict DPU video underlay to bottom-most/fullscreen layer (index == 0)")
 
     # 3b1b. Optional locally rebuilt Mesa 26.2.4 Freedreno GLES/EGL libraries (from Build-A51Mesa.sh),
     # carrying the fd_bo_cache_alloc purged-freelist leak fix.
@@ -742,6 +736,7 @@ esac
     if ss.is_file():
         sst = ss.read_text().replace("microsoft,surface-pro-x", "xiaomi,book-12.4")
         sst = sst.replace('    ln -s /sys/devices/soc0 "$source/rpc-root/socinfo"\n', "")
+        sst = sst.replace('    [ -L "$source/rpc-root/socinfo" ] || ln -s /sys/devices/soc0 "$source/rpc-root/socinfo" 2>/dev/null || true\n', "")
         ovl_anchor = 'chmod 644 "$vendor/overlay/spx-sensors-overlay.apk"'
         if lid_overlay.is_file() and ovl_anchor in sst and "a51-lid-overlay.apk" not in sst:
             sst = sst.replace(

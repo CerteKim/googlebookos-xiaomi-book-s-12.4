@@ -105,6 +105,36 @@ def align_a680_gmem_base_2m():
         print("  patched: adreno_gpu.c (a680 MSM_PARAM_GMEM_BASE = SZ_2M)")
 
 
+def apply_v110_slpi_shutdown_patches():
+    """Apply SPX v1.1.0 GLINK fast-abort and readonly remoteproc crash cleanup patches.
+
+    Note: SPX v1.1.0's patches/drm-618-a6xx-ubwc-hbb/ (a680 HBB=16) is intentionally
+    NOT applied on Xiaomi Book S 12.4, which uses LPDDR4X (highest_bank_bit = 15)
+    matching a6xx_gpu.c's default and Port-A51BoardPatches.sh's ubwc_config.c override.
+    """
+    patches = [
+        (
+            "drivers/rpmsg/qcom_glink_native.c",
+            "qcom_glink_is_shutting_down",
+            REF / "patches/spx-portable-boot/0021-rpmsg-qcom-glink-fast-abort-on-shutdown.patch",
+        ),
+        (
+            "drivers/remoteproc/remoteproc_core.c",
+            "rproc->recovery_disabled && rproc->sysfs_read_only",
+            REF / "patches/spx-portable-boot/0022-remoteproc-stop-subdevs-on-readonly-crash.patch",
+        ),
+    ]
+    for check_rel, marker, pf in patches:
+        assert pf.is_file(), f"Missing SPX v1.1.0 patch: {pf}"
+        if marker in (KDIR / check_rel).read_text():
+            print(f"  already applied: {pf.relative_to(REF)}")
+            continue
+        print(f"  Applying {pf.relative_to(REF)}...")
+        run(
+            ["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-p1", "-i", str(pf)],
+        )
+
+
 def main():
     assert KDIR.is_dir(), f"Missing kernel tree: {KDIR}"
     assert REF.is_dir(), f"Missing reference repo: {REF}"
@@ -115,6 +145,7 @@ def main():
     if COMMIT_SUBJECT in log_out.splitlines():
         print(f"Already applied: {COMMIT_SUBJECT}")
         align_a680_gmem_base_2m()
+        apply_v110_slpi_shutdown_patches()
         return
 
     status = subprocess.check_output(["git", "status", "--porcelain"], cwd=KDIR, text=True)
@@ -166,6 +197,7 @@ def main():
         )
 
     align_a680_gmem_base_2m()
+    apply_v110_slpi_shutdown_patches()
 
     print("== 5. Commit to a51 kernel tree ==")
     run(["git", "add", "-A"])

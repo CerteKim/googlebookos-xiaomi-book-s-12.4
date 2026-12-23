@@ -222,6 +222,10 @@ $SC --file .config --disable ZRAM_DEF_COMP_LZ4
 $SC --file .config --disable ZRAM_DEF_COMP_LZO
 $SC --file .config --set-str ZRAM_DEF_COMP "zstd"
 $SC --file .config --disable ZRAM_WRITEBACK
+# --- MGLRU (from SPX v1.1.0 kernel-6.18-hybrid.config) ---
+$SC --file .config --enable LRU_GEN
+$SC --file .config --enable LRU_GEN_ENABLED
+$SC --file .config --enable LRU_GEN_WALKS_MMU
 # --- USB: keyboard, storage, adb transport later ---
 $SC --file .config --enable USB_SUPPORT
 $SC --file .config --enable USB
